@@ -3,17 +3,23 @@
 package spclient
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	librespot "github.com/elxgy/go-librespot"
 	connectpb "github.com/elxgy/go-librespot/proto/spotify/connectstate"
+	"google.golang.org/protobuf/proto"
 )
 
 func newTestSpclient(t *testing.T, handler http.HandlerFunc) (*Spclient, *httptest.Server) {
@@ -119,4 +125,148 @@ func TestContextResolveSuccess(t *testing.T) {
 	if ctxObj.Uri != uri || len(ctxObj.Pages) != 1 || len(ctxObj.Pages[0].Tracks) != 1 {
 		t.Fatalf("unexpected resolved context: %+v", ctxObj)
 	}
+}
+
+func TestPutConnectStateRawAndDelegation(t *testing.T) {
+	reqProto := &connectpb.PutStateRequest{
+		PutStateReason: connectpb.PutStateReason_PLAYER_STATE_CHANGED,
+		IsActive:       true,
+	}
+	wantReqBytes, err := proto.Marshal(reqProto)
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	wantCluster := &connectpb.Cluster{
+		ActiveDeviceId:     "test-device",
+		ChangedTimestampMs: 123456789,
+		Device: map[string]*connectpb.DeviceInfo{
+			"test-device": {PublicIp: "203.0.113.7"},
+		},
+	}
+	clusterBytes, err := proto.Marshal(wantCluster)
+	if err != nil {
+		t.Fatalf("marshal cluster: %v", err)
+	}
+
+	t.Run("raw returns decoded cluster and headers", func(t *testing.T) {
+		var gotMethod, gotPath, gotConnID, gotContentType string
+		var gotBody []byte
+		c, _ := newTestSpclient(t, func(w http.ResponseWriter, r *http.Request) {
+			gotMethod = r.Method
+			gotPath = r.URL.Path
+			gotConnID = r.Header.Get("X-Spotify-Connection-Id")
+			gotContentType = r.Header.Get("Content-Type")
+			gotBody, _ = io.ReadAll(r.Body)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(clusterBytes)
+		})
+
+		gotCluster, err := c.PutConnectStateRaw(context.Background(), "conn-123", reqProto.PutStateReason, wantReqBytes)
+		if err != nil {
+			t.Fatalf("PutConnectStateRaw failed: %v", err)
+		}
+		if gotMethod != http.MethodPut || gotPath != "/connect-state/v1/devices/test-device" {
+			t.Fatalf("unexpected request %s %s", gotMethod, gotPath)
+		}
+		if gotConnID != "conn-123" || gotContentType != "application/x-protobuf" {
+			t.Fatalf("unexpected headers conn=%q content-type=%q", gotConnID, gotContentType)
+		}
+		if !bytes.Equal(gotBody, wantReqBytes) {
+			t.Fatalf("request body mismatch: got %x, want %x", gotBody, wantReqBytes)
+		}
+		if gotCluster.ActiveDeviceId != wantCluster.ActiveDeviceId ||
+			gotCluster.ChangedTimestampMs != wantCluster.ChangedTimestampMs ||
+			gotCluster.Device["test-device"].GetPublicIp() != "203.0.113.7" {
+			t.Fatalf("unexpected cluster: %+v", gotCluster)
+		}
+	})
+
+	t.Run("PutConnectState marshals and delegates", func(t *testing.T) {
+		var gotBody []byte
+		c, _ := newTestSpclient(t, func(w http.ResponseWriter, r *http.Request) {
+			gotBody, _ = io.ReadAll(r.Body)
+			w.WriteHeader(http.StatusOK)
+		})
+
+		if err := c.PutConnectState(context.Background(), "conn-456", reqProto); err != nil {
+			t.Fatalf("PutConnectState failed: %v", err)
+		}
+		if !bytes.Equal(gotBody, wantReqBytes) {
+			t.Fatalf("delegated body mismatch: got %x, want %x", gotBody, wantReqBytes)
+		}
+	})
+
+	t.Run("unparseable cluster body fails", func(t *testing.T) {
+		c, _ := newTestSpclient(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte{0xff, 0xff, 0xff, 0xff})
+		})
+
+		_, err := c.PutConnectStateRaw(context.Background(), "conn-bad", reqProto.PutStateReason, wantReqBytes)
+		if err == nil || !strings.Contains(err.Error(), "failed unmarshalling Cluster") {
+			t.Fatalf("got %v, want unmarshalling Cluster error", err)
+		}
+	})
+
+	t.Run("429 returns RateLimitedError without retry", func(t *testing.T) {
+		var calls atomic.Int32
+		c, _ := newTestSpclient(t, func(w http.ResponseWriter, _ *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Retry-After", "17")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error_type":"rate_limited","message":"slow down"}`))
+		})
+
+		_, err := c.PutConnectStateRaw(context.Background(), "conn-429", reqProto.PutStateReason, wantReqBytes)
+		var rateErr *RateLimitedError
+		if !errors.As(err, &rateErr) {
+			t.Fatalf("got %v, want *RateLimitedError", err)
+		}
+		if rateErr.RetryAfter != 17*time.Second {
+			t.Fatalf("RetryAfter = %v, want 17s", rateErr.RetryAfter)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("expected 1 attempt on 429, got %d", calls.Load())
+		}
+	})
+
+	t.Run("400 fails permanently without retry", func(t *testing.T) {
+		var calls atomic.Int32
+		c, _ := newTestSpclient(t, func(w http.ResponseWriter, _ *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error_type":"bad_request","message":"invalid payload"}`))
+		})
+
+		_, err := c.PutConnectStateRaw(context.Background(), "conn-400", reqProto.PutStateReason, wantReqBytes)
+		if err == nil || !strings.Contains(err.Error(), "status 400") {
+			t.Fatalf("got %v, want status 400 error", err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("expected 1 attempt on 400, got %d", calls.Load())
+		}
+	})
+
+	t.Run("transient 502 retries and returns cluster", func(t *testing.T) {
+		var calls atomic.Int32
+		c, _ := newTestSpclient(t, func(w http.ResponseWriter, _ *http.Request) {
+			if calls.Add(1) == 1 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(clusterBytes)
+		})
+
+		gotCluster, err := c.PutConnectStateRaw(context.Background(), "conn-502", reqProto.PutStateReason, wantReqBytes)
+		if err != nil {
+			t.Fatalf("expected retry to succeed, got %v", err)
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("expected 2 attempts across 502 retry, got %d", calls.Load())
+		}
+		if gotCluster.ActiveDeviceId != wantCluster.ActiveDeviceId {
+			t.Fatalf("unexpected cluster after retry: %+v", gotCluster)
+		}
+	})
 }

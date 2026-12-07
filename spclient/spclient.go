@@ -196,7 +196,14 @@ func (c *Spclient) PutConnectState(ctx context.Context, spotConnId string, reqPr
 	if err != nil {
 		return fmt.Errorf("failed marshalling PutStateRequest: %w", err)
 	}
-	_, err = backoff.RetryWithData(func() (*http.Response, error) {
+	_, err = c.PutConnectStateRaw(ctx, spotConnId, reqProto.GetPutStateReason(), reqBody)
+	return err
+}
+
+// PutConnectStateRaw PUTs an already marshalled PutStateRequest so callers can
+// snapshot state on their owner goroutine before handing bytes to a worker.
+func (c *Spclient) PutConnectStateRaw(ctx context.Context, spotConnId string, reason connectpb.PutStateReason, reqBody []byte) (*connectpb.Cluster, error) {
+	respBody, err := backoff.RetryWithData(func() ([]byte, error) {
 		resp, err := c.Request(
 			ctx,
 			"PUT",
@@ -233,14 +240,20 @@ func (c *Spclient) PutConnectState(ctx context.Context, spotConnId string, reqPr
 			}
 			return nil, reqErr
 		} else {
-			c.log.Debugf("put connect state because %s", reqProto.PutStateReason)
-			return resp, nil
+			c.log.Debugf("put connect state because %s", reason)
+			return io.ReadAll(resp.Body)
 		}
 	}, backoff.WithContext(backoff.WithMaxRetries(backoff.NewConstantBackOff(1*time.Second), 2), ctx))
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return nil
+
+	var cluster connectpb.Cluster
+	if err := proto.Unmarshal(respBody, &cluster); err != nil {
+		return nil, fmt.Errorf("failed unmarshalling Cluster: %w", err)
+	}
+
+	return &cluster, nil
 }
 
 // RateLimitedError reports a connect-state 429; RetryAfter is the advised cooldown.
