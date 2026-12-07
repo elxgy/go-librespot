@@ -631,7 +631,13 @@ func (p *AppPlayer) handleMprisEvent(ctx context.Context, req mpris.MediaPlayer2
 func (p *AppPlayer) Close() {
 	p.stop <- struct{}{}
 	p.player.Close()
-	p.sess.Close()
+	closeStream(p.primaryStream)
+	p.primaryStream = nil
+	closeStream(p.secondaryStream)
+	p.secondaryStream = nil
+	if p.sess != nil {
+		p.sess.Close()
+	}
 }
 
 func (p *AppPlayer) Run(ctx context.Context, apiRecv <-chan ApiRequest, mprisRecv <-chan mpris.MediaPlayer2PlayerCommand) {

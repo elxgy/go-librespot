@@ -317,7 +317,9 @@ func (p *AppPlayer) loadCurrentTrack(ctx context.Context, paused, drop bool) err
 		}
 	}()
 	if oldStream != nil {
-		p.sess.Events().OnPrimaryStreamUnload(oldStream, p.player.PositionMs())
+		if p.sess != nil && p.sess.Events() != nil {
+			p.sess.Events().OnPrimaryStreamUnload(oldStream, p.player.PositionMs())
+		}
 		p.primaryStream = nil
 	}
 
@@ -377,7 +379,9 @@ func (p *AppPlayer) loadCurrentTrack(ctx context.Context, paused, drop bool) err
 	}
 	committed = true
 
-	p.sess.Events().PostPrimaryStreamLoad(p.primaryStream, paused)
+	if p.sess != nil && p.sess.Events() != nil {
+		p.sess.Events().PostPrimaryStreamLoad(p.primaryStream, paused)
+	}
 
 	p.app.log.WithField("uri", spotId.Uri()).
 		Infof("loaded %s %s (paused: %t, position: %dms, duration: %dms, prefetched: %t)", spotId.Type(),

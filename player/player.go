@@ -175,22 +175,15 @@ type Options struct {
 	//
 	// This is only supported on the pipe backend.
 	AudioOutputPipeFormat string
+
+	// NewOutput, when non-nil, overrides default audio output creation.
+	NewOutput func(source librespot.Float32Reader, volume float32) (output.Output, error)
 }
 
 func NewPlayer(opts *Options) (*Player, error) {
-	p := &Player{
-		log:                       opts.Log,
-		crossfadeSamples:          max(opts.CrossfadeSamples, 0),
-		sp:                        opts.Spclient,
-		audioKey:                  opts.AudioKey,
-		events:                    opts.Events,
-		cache:                     opts.Cache,
-		cdnQuarantine:             make(map[string]time.Time),
-		flacEnabled:               opts.FlacEnabled,
-		normalisationEnabled:      opts.NormalisationEnabled,
-		normalisationUseAlbumGain: opts.NormalisationUseAlbumGain,
-		normalisationPregain:      opts.NormalisationPregain,
-		newOutput: func(reader librespot.Float32Reader, volume float32) (output.Output, error) {
+	newOut := opts.NewOutput
+	if newOut == nil {
+		newOut = func(reader librespot.Float32Reader, volume float32) (output.Output, error) {
 			return output.NewOutput(&output.NewOutputOptions{
 				Log:              opts.Log,
 				Backend:          opts.AudioBackend,
@@ -208,7 +201,21 @@ func NewPlayer(opts *Options) (*Player, error) {
 				OutputPipe:       opts.AudioOutputPipe,
 				OutputPipeFormat: opts.AudioOutputPipeFormat,
 			})
-		},
+		}
+	}
+	p := &Player{
+		log:                       opts.Log,
+		crossfadeSamples:          max(opts.CrossfadeSamples, 0),
+		sp:                        opts.Spclient,
+		audioKey:                  opts.AudioKey,
+		events:                    opts.Events,
+		cache:                     opts.Cache,
+		cdnQuarantine:             make(map[string]time.Time),
+		flacEnabled:               opts.FlacEnabled,
+		normalisationEnabled:      opts.NormalisationEnabled,
+		normalisationUseAlbumGain: opts.NormalisationUseAlbumGain,
+		normalisationPregain:      opts.NormalisationPregain,
+		newOutput:                 newOut,
 
 		cmd:     make(chan playerCmd),
 		ev:      make(chan Event, 128),
@@ -984,5 +991,5 @@ func (p *Player) NewStream(ctx context.Context, client *http.Client, spotId libr
 
 	succeeded = true
 	streamHandedOff = true
-	return &Stream{PlaybackId: playbackId, RequestedId: requestedId, Source: &closeOnceSource{AudioSource: stream}, Media: media, File: file, closers: []io.Closer{decryptedStream}}, nil
+	return WrapStream(playbackId, requestedId, stream, media, file, decryptedStream), nil
 }

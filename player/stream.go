@@ -38,6 +38,23 @@ type Stream struct {
 	closeErr  error
 }
 
+// WrapStream attaches close-once source protection and owned closers to a stream.
+func WrapStream(playbackId []byte, requestedId librespot.SpotifyId, source librespot.AudioSource, media *librespot.Media, file *metadatapb.AudioFile, closers ...io.Closer) *Stream {
+	if source != nil {
+		if _, ok := source.(*closeOnceSource); !ok {
+			source = &closeOnceSource{AudioSource: source}
+		}
+	}
+	return &Stream{
+		PlaybackId:  playbackId,
+		RequestedId: requestedId,
+		Source:      source,
+		Media:       media,
+		File:        file,
+		closers:     closers,
+	}
+}
+
 func (s *Stream) Is(id librespot.SpotifyId) bool {
 	// A restricted track may have been relinked to an alternative with a
 	// different gid (see getUnrestrictedTrack); without this check a
