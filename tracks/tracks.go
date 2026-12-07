@@ -3,6 +3,7 @@ package tracks
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	librespot "github.com/elxgy/go-librespot"
@@ -806,6 +807,19 @@ func (tl *List) SetQueue(_ []*connectpb.ContextTrack, next []*connectpb.ContextT
 
 func (tl *List) SetPlayingQueue(val bool) {
 	tl.playingQueue = len(tl.queue) > 0 && val
+}
+
+// UpcomingQueue returns a shallow copy of the manually queued tracks still to
+// play, excluding the currently playing queue entry. It never fetches pages or
+// modifies playbackOrder.
+func (tl *List) UpcomingQueue() []*connectpb.ContextTrack {
+	if tl.playingQueue {
+		if len(tl.queue) <= 1 {
+			return nil
+		}
+		return slices.Clone(tl.queue[1:])
+	}
+	return slices.Clone(tl.queue)
 }
 
 func (tl *List) ToggleShuffle(ctx context.Context, shuffle bool) error {
