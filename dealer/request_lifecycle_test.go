@@ -9,6 +9,7 @@ import (
 	librespot "github.com/elxgy/go-librespot"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -67,4 +68,33 @@ func TestBlockedReceiverBoundsOutstandingRequests(t *testing.T) {
 	if got := len(d.requestSlots); got != 0 {
 		t.Fatalf("%d requests left after close", got)
 	}
+}
+
+func TestDeliveryAtDeadlineCannotBeClaimed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := NewDealer(&librespot.NullLogger{}, &http.Client{}, nil, nil, context.Background())
+		requests := make(chan Request)
+		d.requestReceivers["command"] = requestReceiver{c: requests}
+		msg := &RawMessage{MessageIdent: "command"}
+		msg.Payload.Compressed = []byte(`{}`)
+		d.handleRequest(msg)
+		var received bool
+		var claimed bool
+		go func() {
+			time.Sleep(dealerReplyTimeout)
+			select {
+			case req := <-requests:
+				received = true
+				claimed = req.Claim()
+			default:
+			}
+		}()
+		time.Sleep(dealerReplyTimeout + time.Millisecond)
+		synctest.Wait()
+		if received && claimed {
+			t.Fatal("expired request was claimed")
+		}
+		d.Close()
+		d.requestWG.Wait()
+	})
 }
