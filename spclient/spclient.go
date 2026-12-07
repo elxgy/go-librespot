@@ -419,6 +419,30 @@ func (c *Spclient) PlaylistSignals(ctx context.Context, playlist librespot.Spoti
 	return &protoResp, nil
 }
 
+// ContextResolveError reports a non-200 status from context resolution.
+// Transient 5xx statuses are retried inside Request before reaching this error.
+type ContextResolveError struct {
+	StatusCode int
+}
+
+func (e *ContextResolveError) Error() string {
+	return e.httpStatusError().Error()
+}
+
+func (e *ContextResolveError) Unwrap() error {
+	return e.httpStatusError()
+}
+
+func (e *ContextResolveError) httpStatusError() *librespot.HTTPStatusError {
+	return &librespot.HTTPStatusError{Endpoint: "context resolve", StatusCode: e.StatusCode}
+}
+
+// IsAccessDenied reports whether the backend refused the context to this
+// account (403 or 404) rather than failing to produce it.
+func (e *ContextResolveError) IsAccessDenied() bool {
+	return e.StatusCode == http.StatusForbidden || e.StatusCode == http.StatusNotFound
+}
+
 func (c *Spclient) ContextResolve(ctx context.Context, uri string) (*connectpb.Context, error) {
 	resp, err := c.Request(ctx, "GET", fmt.Sprintf("/context-resolve/v1/%s", uri), nil, nil, nil)
 	if err != nil {
@@ -428,7 +452,7 @@ func (c *Spclient) ContextResolve(ctx context.Context, uri string) (*connectpb.C
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("invalid status code from context resolve: %d", resp.StatusCode)
+		return nil, &ContextResolveError{StatusCode: resp.StatusCode}
 	}
 
 	respBytes, err := io.ReadAll(resp.Body)
