@@ -265,7 +265,17 @@ func (r *HttpChunkedReader) fetchChunk(idx int) ([]byte, error) {
 		chunk.Wait()
 	}
 
-	data, err := r.downloadAndRead(idx)
+	return r.downloadClaimedChunk(idx, chunk)
+}
+
+func (r *HttpChunkedReader) downloadClaimedChunk(idx int, chunk *chunkItem) ([]byte, error) {
+	var data []byte
+	var err error
+	if r.isClosed() {
+		err = net.ErrClosed
+	} else {
+		data, err = r.downloadAndRead(idx)
+	}
 
 	chunk.L.Lock()
 	chunk.fetching = false
@@ -302,17 +312,29 @@ func (r *HttpChunkedReader) prefetchChunks(curr int) {
 }
 
 func (r *HttpChunkedReader) startPrefetch(idx int) bool {
-	r.prefetchMu.Lock()
-	defer r.prefetchMu.Unlock()
+	chunk := r.chunks[idx]
 
+	r.prefetchMu.Lock()
 	if r.isClosed() {
+		r.prefetchMu.Unlock()
 		return false
 	}
 
+	chunk.L.Lock()
+	if chunk.data != nil || chunk.fetching {
+		chunk.L.Unlock()
+		r.prefetchMu.Unlock()
+		return true
+	}
+	chunk.fetching = true
+	chunk.L.Unlock()
+
 	r.prefetchWg.Add(1)
+	r.prefetchMu.Unlock()
+
 	go func() {
 		defer r.prefetchWg.Done()
-		_, _ = r.fetchChunk(idx)
+		_, _ = r.downloadClaimedChunk(idx, chunk)
 	}()
 
 	return true
