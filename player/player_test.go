@@ -3,6 +3,7 @@
 package player
 
 import (
+	"errors"
 	"slices"
 	"sync"
 	"testing"
@@ -199,5 +200,18 @@ func TestCloseUnblocksFullEventChannel(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("close blocked behind full event channel")
+	}
+}
+
+func TestCloseRacesSecondaryPrefetch(t *testing.T) {
+	p := newTestPlayer(t, &recordingOutput{})
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Go(func() { p.SetSecondaryStream(&countedAudioSource{}) })
+	}
+	wg.Go(p.Close)
+	wg.Wait()
+	if err := p.Play(); !errors.Is(err, ErrPlayerClosed) {
+		t.Fatalf("got %v, want closed player", err)
 	}
 }
