@@ -51,6 +51,9 @@ func (c *shannonConn) sendPacket(ctx context.Context, pktType PacketType, payloa
 
 	c.sendLock.Lock()
 	defer c.sendLock.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	// set nonce on cipher and increment
 	c.sendCipher.NonceU32(c.sendNonce)

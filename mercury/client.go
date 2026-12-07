@@ -14,6 +14,7 @@ import (
 )
 
 type hermesRequest struct {
+	ctx    context.Context
 	header *spotifypb.MercuryHeader
 	parts  [][]byte
 	seq    uint64
@@ -163,7 +164,7 @@ func (c *Client) reqChanReq(req hermesRequest) {
 		_, _ = buf.Write(part)
 	}
 
-	if err := c.ap.Send(c.baseCtx, ap.PacketTypeMercuryReq, buf.Bytes()); err != nil {
+	if err := c.ap.Send(req.ctx, ap.PacketTypeMercuryReq, buf.Bytes()); err != nil {
 		c.takeRequest(req.seq)
 		req.resp <- hermesResponse{err: fmt.Errorf("failed sending mercury request: %w", err)}
 	}
@@ -200,7 +201,10 @@ func (c *Client) failPendingRequests(err error) {
 }
 
 func (c *Client) Request(ctx context.Context, method, uri string, fields map[string][]byte, payload []byte) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	done := c.ap.Done()
+	generation := c.ap.GenerationDone()
 
 	c.startReceiving()
 
@@ -222,7 +226,7 @@ func (c *Client) Request(ctx context.Context, method, uri string, fields map[str
 		parts = append(parts, payload[i:min(len(payload), i+0xffff)])
 	}
 
-	req := hermesRequest{resp: make(chan hermesResponse, 1)}
+	req := hermesRequest{ctx: ctx, resp: make(chan hermesResponse, 1)}
 	c.reqsMu.Lock()
 	req.seq = c.nextSeq
 	c.nextSeq++
@@ -236,19 +240,27 @@ func (c *Client) Request(ctx context.Context, method, uri string, fields map[str
 	select {
 	case <-done:
 		return nil, ap.ErrAccesspointClosed
+	case <-generation:
+		return nil, ap.ErrAccesspointReconnected
 	case c.reqChan <- req:
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
 
 	var resp hermesResponse
 	select {
 	case resp = <-req.resp:
+		select {
+		case <-generation:
+			return nil, ap.ErrAccesspointReconnected
+		default:
+		}
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-done:
 		return nil, ap.ErrAccesspointClosed
+	case <-generation:
+		return nil, ap.ErrAccesspointReconnected
 	}
 
 	if resp.err != nil {

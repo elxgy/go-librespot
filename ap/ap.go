@@ -57,13 +57,16 @@ type Accesspoint struct {
 	conn    net.Conn
 	encConn *shannonConn
 
-	done            chan struct{}
-	closeOnce       sync.Once
-	recvLoopOnce    sync.Once
-	recvChans       map[PacketType][]chan Packet
-	recvChansLock   sync.RWMutex
-	lastPongAck     time.Time
-	lastPongAckLock sync.Mutex
+	done             chan struct{}
+	closeOnce        sync.Once
+	recvLoopOnce     sync.Once
+	generationMu     sync.Mutex
+	generation       chan struct{}
+	generationClosed bool
+	recvChans        map[PacketType][]chan Packet
+	recvChansLock    sync.RWMutex
+	lastPongAck      time.Time
+	lastPongAckLock  sync.Mutex
 
 	// connMu protects conn, encConn, and welcome pointer state.
 	connMu  sync.RWMutex
@@ -83,6 +86,35 @@ func (ap *Accesspoint) Done() <-chan struct{} {
 }
 
 var ErrAccesspointClosed = errors.New("accesspoint closed")
+var ErrAccesspointReconnected = errors.New("accesspoint connection replaced")
+
+func (ap *Accesspoint) GenerationDone() <-chan struct{} {
+	ap.generationMu.Lock()
+	defer ap.generationMu.Unlock()
+	if ap.generation == nil {
+		ap.generation = make(chan struct{})
+	}
+	return ap.generation
+}
+
+func (ap *Accesspoint) invalidateGeneration() {
+	ap.generationMu.Lock()
+	defer ap.generationMu.Unlock()
+	if ap.generation == nil {
+		ap.generation = make(chan struct{})
+	}
+	if !ap.generationClosed {
+		close(ap.generation)
+		ap.generationClosed = true
+	}
+}
+
+func (ap *Accesspoint) renewGeneration() {
+	ap.generationMu.Lock()
+	defer ap.generationMu.Unlock()
+	ap.generation = make(chan struct{})
+	ap.generationClosed = false
+}
 
 func (ap *Accesspoint) init(ctx context.Context) (err error) {
 	// read 16 nonce bytes
@@ -358,6 +390,8 @@ loop:
 					case ch <- Packet{Type: pkt, Payload: payload}:
 					case <-ap.done:
 						break loop
+					default:
+						ap.log.Warnf("dropping packet %v for slow accesspoint receiver", pkt)
 					}
 					handled = true
 				}
@@ -370,6 +404,7 @@ loop:
 	}
 
 	// always close as we might end up here because of application errors
+	ap.invalidateGeneration()
 	ap.closeConn()
 
 	// if we shouldn't stop, try to reconnect
@@ -444,6 +479,7 @@ func (ap *Accesspoint) reconnect() (err error) {
 	}
 
 	ap.resetPongAckDeadline()
+	ap.renewGeneration()
 
 	// if we are here the "recvLoop" has already died, restart it
 	go ap.recvLoop()
