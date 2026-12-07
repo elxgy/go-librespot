@@ -22,8 +22,15 @@ func (e KeyProviderError) Error() string {
 	return fmt.Sprintf("failed retrieving aes key with code %d", e.Code)
 }
 
+type requestAccesspoint interface {
+	Done() <-chan struct{}
+	GenerationDone() <-chan struct{}
+	Receive(...ap.PacketType) <-chan ap.Packet
+	SendForGeneration(context.Context, <-chan struct{}, ap.PacketType, []byte) error
+}
+
 type KeyProvider struct {
-	ap      *ap.Accesspoint
+	ap      requestAccesspoint
 	log     librespot.Logger
 	baseCtx context.Context
 

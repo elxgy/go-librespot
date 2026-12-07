@@ -30,9 +30,16 @@ type hermesResponse struct {
 	err error
 }
 
+type requestAccesspoint interface {
+	Done() <-chan struct{}
+	GenerationDone() <-chan struct{}
+	Receive(...ap.PacketType) <-chan ap.Packet
+	SendForGeneration(context.Context, <-chan struct{}, ap.PacketType, []byte) error
+}
+
 type Client struct {
 	log     librespot.Logger
-	ap      *ap.Accesspoint
+	ap      requestAccesspoint
 	baseCtx context.Context
 
 	recvLoopOnce sync.Once

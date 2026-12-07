@@ -29,3 +29,45 @@ func TestRequestDeadlineWhileEnqueueBlocked(t *testing.T) {
 		t.Fatal("cancelled request still pending")
 	}
 }
+
+type replacementAP struct {
+	done       chan struct{}
+	generation chan struct{}
+	packets    chan ap.Packet
+	sent       chan struct{}
+}
+
+func (a *replacementAP) Done() <-chan struct{}                     { return a.done }
+func (a *replacementAP) GenerationDone() <-chan struct{}           { return a.generation }
+func (a *replacementAP) Receive(...ap.PacketType) <-chan ap.Packet { return a.packets }
+func (a *replacementAP) SendForGeneration(ctx context.Context, generation <-chan struct{}, _ ap.PacketType, _ []byte) error {
+	close(a.sent)
+	select {
+	case <-generation:
+		return ap.ErrAccesspointReconnected
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestRequestFailsOnConnectionReplacementAfterSend(t *testing.T) {
+	a := &replacementAP{done: make(chan struct{}), generation: make(chan struct{}), packets: make(chan ap.Packet), sent: make(chan struct{})}
+	c := &Client{ap: a, log: &librespot.NullLogger{}, baseCtx: context.Background(), reqs: make(map[uint64]hermesRequest), reqChan: make(chan hermesRequest)}
+	result := make(chan error, 1)
+	go func() { _, err := c.Request(context.Background(), "GET", "hm://test", nil, nil); result <- err }()
+	select {
+	case <-a.sent:
+	case <-time.After(time.Second):
+		t.Fatal("send did not start")
+	}
+	close(a.generation)
+	select {
+	case err := <-result:
+		if !errors.Is(err, ap.ErrAccesspointReconnected) {
+			t.Fatalf("got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("request did not fail")
+	}
+	close(a.done)
+}
