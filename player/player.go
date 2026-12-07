@@ -984,5 +984,5 @@ func (p *Player) NewStream(ctx context.Context, client *http.Client, spotId libr
 
 	succeeded = true
 	streamHandedOff = true
-	return &Stream{PlaybackId: playbackId, RequestedId: requestedId, Source: stream, Media: media, File: file, closers: []io.Closer{decryptedStream, rawStream}}, nil
+	return &Stream{PlaybackId: playbackId, RequestedId: requestedId, Source: &closeOnceSource{AudioSource: stream}, Media: media, File: file, closers: []io.Closer{decryptedStream}}, nil
 }

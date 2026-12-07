@@ -134,3 +134,31 @@ func TestStreamCloseConcurrentOnlyOnce(t *testing.T) {
 		t.Fatalf("closer called %d times", got)
 	}
 }
+
+type countedAudioSource struct{ count atomic.Int32 }
+
+func (s *countedAudioSource) Read([]float32) (int, error) { return 0, io.EOF }
+func (s *countedAudioSource) Close() error                { s.count.Add(1); return nil }
+func (s *countedAudioSource) SetPositionMs(int64) error   { return nil }
+func (s *countedAudioSource) PositionMs() int64           { return 0 }
+
+func TestDetachedStreamClosesSourceAndOwnedResourcesOnce(t *testing.T) {
+	underlying := &countedAudioSource{}
+	resource := &atomicCloser{}
+	stream := &Stream{Source: &closeOnceSource{AudioSource: underlying}, closers: []io.Closer{resource}}
+	switcher := NewSwitchingAudioSource(0)
+	switcher.SetPrimary(stream.Source)
+	switcher.SetPrimary(&countedAudioSource{})
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() { _ = stream.Close() })
+	}
+	wg.Wait()
+	_ = switcher.Close()
+	if got := underlying.count.Load(); got != 1 {
+		t.Fatalf("decoder closed %d times", got)
+	}
+	if got := resource.count.Load(); got != 1 {
+		t.Fatalf("resource closed %d times", got)
+	}
+}

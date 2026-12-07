@@ -10,6 +10,17 @@ import (
 	metadatapb "github.com/elxgy/go-librespot/proto/spotify/metadata"
 )
 
+type closeOnceSource struct {
+	librespot.AudioSource
+	once sync.Once
+	err  error
+}
+
+func (s *closeOnceSource) Close() error {
+	s.once.Do(func() { s.err = s.AudioSource.Close() })
+	return s.err
+}
+
 type Stream struct {
 	PlaybackId []byte
 
