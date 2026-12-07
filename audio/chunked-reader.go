@@ -105,6 +105,10 @@ func newChunkHTTPClient(caller *http.Client) *http.Client {
 }
 
 func NewHttpChunkedReader(log librespot.Logger, client *http.Client, audioUrl string) (_ *HttpChunkedReader, err error) {
+	return NewHttpChunkedReaderContext(context.Background(), log, client, audioUrl)
+}
+
+func NewHttpChunkedReaderContext(constructionCtx context.Context, log librespot.Logger, client *http.Client, audioUrl string) (_ *HttpChunkedReader, err error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &HttpChunkedReader{
 		log:    log,
@@ -126,7 +130,7 @@ func NewHttpChunkedReader(log librespot.Logger, client *http.Client, audioUrl st
 	}()
 
 	// request the first chunk, needed for the complete content length
-	firstChunkCtx, firstChunkCancel := context.WithTimeout(r.ctx, chunkReadTimeout)
+	firstChunkCtx, firstChunkCancel := context.WithTimeout(constructionCtx, chunkReadTimeout)
 	defer firstChunkCancel()
 	resp, err := r.downloadChunk(firstChunkCtx, 0)
 	if err != nil {

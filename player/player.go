@@ -531,7 +531,9 @@ func (p *Player) SetSecondaryStream(source librespot.AudioSource) {
 	<-resp
 }
 
-func (p *Player) httpChunkedReaderFromStorageResolve(log librespot.Logger, client *http.Client, storageResolve *downloadpb.StorageResolveResponse) (*audio.HttpChunkedReader, error) {
+func (p *Player) httpChunkedReaderFromStorageResolve(ctx context.Context, log librespot.Logger, client *http.Client, storageResolve *downloadpb.StorageResolveResponse) (*audio.HttpChunkedReader, error) {
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
 	if storageResolve.Result == downloadpb.StorageResolveResponse_STORAGE {
 		return nil, fmt.Errorf("old storage not supported")
 	} else if storageResolve.Result == downloadpb.StorageResolveResponse_RESTRICTED {
@@ -567,8 +569,11 @@ func (p *Player) httpChunkedReaderFromStorageResolve(log librespot.Logger, clien
 			}
 
 			var rawStream *audio.HttpChunkedReader
-			rawStream, err = audio.NewHttpChunkedReader(log, client, cdnUrl.String())
+			rawStream, err = audio.NewHttpChunkedReaderContext(ctx, log, client, cdnUrl.String())
 			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
 				log.WithError(err).WithField("host", cdnUrl.Host).Warnf("failed creating chunked reader, trying next url")
 				p.cdnQuarantineMu.Lock()
 				p.cdnQuarantine[cdnUrl.Host] = time.Now()
@@ -879,7 +884,7 @@ func (p *Player) NewStream(ctx context.Context, client *http.Client, spotId libr
 		p.events.PostStreamRequestAudioKey(playbackId)
 		p.events.PostStreamResolveStorage(playbackId)
 
-		httpStream, err := p.httpChunkedReaderFromStorageResolve(log, client, storageResolve)
+		httpStream, err := p.httpChunkedReaderFromStorageResolve(ctx, log, client, storageResolve)
 		if err != nil {
 			return nil, fmt.Errorf("failed creating chunked reader: %w", err)
 		}
