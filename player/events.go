@@ -25,6 +25,7 @@ type Event struct {
 	// and only use a non-nil source to discard stops for a track that
 	// has since been replaced.
 	Source librespot.AudioSource
+	Err    error
 }
 
 type EventManager interface {

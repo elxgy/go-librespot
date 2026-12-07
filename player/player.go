@@ -411,7 +411,7 @@ loop:
 				if errors.As(err, &sourceErr) {
 					failedSource = sourceErr.Source
 				}
-				p.ev <- Event{Type: EventTypeStop, Source: failedSource}
+				p.ev <- Event{Type: EventTypeStop, Source: failedSource, Err: err}
 			} else {
 				// nil error means the output finished after a natural EOF: same
 				// flow as the source-done signal so the next track loads.

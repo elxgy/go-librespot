@@ -68,3 +68,15 @@ func TestChunkedReaderSurvivesConstructionContext(t *testing.T) {
 		t.Fatalf("read %q: %v", buf, err)
 	}
 }
+
+func TestChunkedReaderReturnsTypedRefusal(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer server.Close()
+	_, err := NewHttpChunkedReaderContext(context.Background(), &librespot.NullLogger{}, server.Client(), server.URL)
+	var status *librespot.HTTPStatusError
+	if !errors.As(err, &status) || status.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected typed 403, got %v", err)
+	}
+}

@@ -207,7 +207,11 @@ func (r *HttpChunkedReader) downloadChunk(ctx context.Context, idx int) (*http.R
 
 		if resp.StatusCode != http.StatusPartialContent {
 			_ = resp.Body.Close()
-			return nil, fmt.Errorf("invalid chunk response status: %s", resp.Status)
+			statusErr := &librespot.HTTPStatusError{Endpoint: "audio file", StatusCode: resp.StatusCode}
+			if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+				return nil, backoff.Permanent(statusErr)
+			}
+			return nil, statusErr
 		}
 
 		return resp, nil
