@@ -80,3 +80,26 @@ func TestChunkedReaderReturnsTypedRefusal(t *testing.T) {
 		t.Fatalf("expected typed 403, got %v", err)
 	}
 }
+
+func TestLaterRangeRefusalIsTyped(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "bytes=0-1048575" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Range", "bytes 0-1048575/1048577")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(make([]byte, DefaultChunkSize))
+	}))
+	defer server.Close()
+	reader, err := NewHttpChunkedReaderContext(context.Background(), &librespot.NullLogger{}, server.Client(), server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	_, err = reader.ReadAt(make([]byte, 1), DefaultChunkSize)
+	var status *librespot.HTTPStatusError
+	if !errors.As(err, &status) || status.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected typed later-range 403, got %v", err)
+	}
+}
