@@ -24,10 +24,11 @@ const (
 
 	// chunkResponseHeaderTimeout bounds time-to-headers for a CDN request.
 	chunkResponseHeaderTimeout = 10 * time.Second
-	// chunkReadTimeout bounds a full chunk download (headers + 1 MiB body,
-	// including retries) so a stalled CDN connection cannot hang the reader.
-	chunkReadTimeout = 60 * time.Second
 )
+
+// chunkReadTimeout bounds a full chunk download (headers + 1 MiB body,
+// including retries) so a stalled CDN connection cannot hang the reader.
+var chunkReadTimeout = 60 * time.Second
 
 var contentRangeRegexp = regexp.MustCompile("^bytes (\\d+)-(\\d+)/(\\d+)$")
 
