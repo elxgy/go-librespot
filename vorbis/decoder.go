@@ -379,6 +379,9 @@ func (d *Decoder) SetPositionMs(pos int64) (err error) {
 
 	// we trust that the bytes offset we were given is accurate and process the data at this point
 	if _, err = d.readChunk(); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
 		return fmt.Errorf("failed reading chunk: %w", err)
 	}
 

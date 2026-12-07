@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	librespot "github.com/elxgy/go-librespot"
@@ -113,5 +115,22 @@ func TestStreamIsMatchesRequestedIdAfterRelink(t *testing.T) {
 	other := librespot.SpotifyIdFromGid(librespot.SpotifyIdTypeTrack, bytes.Repeat([]byte{0x03}, 16))
 	if s.Is(other) {
 		t.Fatal("stream must not match an unrelated id")
+	}
+}
+
+type atomicCloser struct{ count atomic.Int32 }
+
+func (c *atomicCloser) Close() error { c.count.Add(1); return nil }
+
+func TestStreamCloseConcurrentOnlyOnce(t *testing.T) {
+	c := &atomicCloser{}
+	s := &Stream{closers: []io.Closer{c}}
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Go(func() { _ = s.Close() })
+	}
+	wg.Wait()
+	if got := c.count.Load(); got != 1 {
+		t.Fatalf("closer called %d times", got)
 	}
 }

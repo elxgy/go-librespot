@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"sync"
 
 	librespot "github.com/elxgy/go-librespot"
 	metadatapb "github.com/elxgy/go-librespot/proto/spotify/metadata"
@@ -21,7 +22,9 @@ type Stream struct {
 	Media  *librespot.Media
 	File   *metadatapb.AudioFile
 
-	closers []io.Closer
+	closers   []io.Closer
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func (s *Stream) Is(id librespot.SpotifyId) bool {
@@ -43,12 +46,13 @@ func (s *Stream) Is(id librespot.SpotifyId) bool {
 }
 
 func (s *Stream) Close() error {
-	var err error
-	if closer, ok := s.Source.(io.Closer); ok {
-		err = closer.Close()
-	}
-	for _, c := range s.closers {
-		err = errors.Join(err, c.Close())
-	}
-	return err
+	s.closeOnce.Do(func() {
+		if closer, ok := s.Source.(io.Closer); ok {
+			s.closeErr = closer.Close()
+		}
+		for _, c := range s.closers {
+			s.closeErr = errors.Join(s.closeErr, c.Close())
+		}
+	})
+	return s.closeErr
 }
