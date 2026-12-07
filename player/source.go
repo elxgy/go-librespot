@@ -104,10 +104,14 @@ func (s *SwitchingAudioSource) SetPrimary(source librespot.AudioSource) {
 	// disturb the fade that is still in progress.
 	if s.source[s.which] != source {
 		// A genuinely new source replaces whatever was there, including any
-		// in-flight crossfade tail.
+		// in-flight crossfade tail and any unread EOF signal from the displaced source.
 		s.resetCrossfade()
 		displaced = s.source[s.which]
 		s.source[s.which] = source
+		select {
+		case <-s.done:
+		default:
+		}
 	}
 
 	// If the same source was also prefetched into the secondary slot (e.g. a

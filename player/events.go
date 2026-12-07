@@ -19,6 +19,10 @@ const (
 
 type Event struct {
 	Type EventType
+	// StreamGen identifies the primary stream this event came from, counting up
+	// each time one is set. Embedders holding events across a stream swap use
+	// this to tell an outgoing stream's end from the incoming one's.
+	StreamGen uint64
 	// Source names the audio source that failed for EventTypeStop.
 	// It is nil for explicit stops and for stops whose failing source
 	// is unknown; embedders must handle a nil source exactly as before

@@ -215,3 +215,267 @@ func TestCloseRacesSecondaryPrefetch(t *testing.T) {
 		t.Fatalf("got %v, want closed player", err)
 	}
 }
+
+func TestEventsCarryStreamGen(t *testing.T) {
+	out := &recordingOutput{}
+	p := newTestPlayer(t, out)
+
+	if gen := p.StreamGen(); gen != 0 {
+		t.Fatalf("nothing set yet, got generation %d", gen)
+	}
+
+	if err := p.SetPrimaryStream(rampSource(100, 0, 0), false, false); err != nil {
+		t.Fatalf("initial load failed: %v", err)
+	}
+	first := p.StreamGen()
+	if first != 1 {
+		t.Fatalf("first stream should be generation 1, got %d", first)
+	}
+	if ev := <-p.Receive(); ev.Type != EventTypePlay || ev.StreamGen != first {
+		t.Fatalf("expected play from generation %d, got %+v", first, ev)
+	}
+
+	if err := p.Pause(); err != nil {
+		t.Fatalf("pause failed: %v", err)
+	}
+	if ev := <-p.Receive(); ev.Type != EventTypePause || ev.StreamGen != first {
+		t.Fatalf("expected pause from generation %d, got %+v", first, ev)
+	}
+
+	if err := p.Play(); err != nil {
+		t.Fatalf("resume failed: %v", err)
+	}
+	if ev := <-p.Receive(); ev.Type != EventTypeResume || ev.StreamGen != first {
+		t.Fatalf("expected resume from generation %d, got %+v", first, ev)
+	}
+
+	// Setting a secondary stream must not advance the primary generation.
+	p.SetSecondaryStream(rampSource(100, 500, 0))
+	if gen := p.StreamGen(); gen != first {
+		t.Fatalf("secondary should not advance generation, got %d", gen)
+	}
+
+	if err := p.SetPrimaryStream(rampSource(100, 1000, 0), true, false); err != nil {
+		t.Fatalf("second load failed: %v", err)
+	}
+	second := p.StreamGen()
+	if second != first+1 {
+		t.Fatalf("second stream should be generation %d, got %d", first+1, second)
+	}
+	if ev := <-p.Receive(); ev.Type != EventTypePause || ev.StreamGen != second {
+		t.Fatalf("expected pause from generation %d, got %+v", second, ev)
+	}
+
+	p.Stop()
+	if ev := <-p.Receive(); ev.Type != EventTypeStop || ev.StreamGen != second {
+		t.Fatalf("expected stop from generation %d, got %+v", second, ev)
+	}
+}
+
+type controllableOutput struct {
+	mu       sync.Mutex
+	closed   bool
+	closedCh chan struct{}
+	closeOne sync.Once
+	errCh    chan error
+	reader   librespot.Float32Reader
+}
+
+func (o *controllableOutput) Pause() error            { return nil }
+func (o *controllableOutput) Resume() error           { return nil }
+func (o *controllableOutput) Drop() error             { return nil }
+func (o *controllableOutput) DelayMs() (int64, error) { return 0, nil }
+func (o *controllableOutput) SetVolume(float32)       {}
+func (o *controllableOutput) Error() <-chan error     { return o.errCh }
+func (o *controllableOutput) Close() error {
+	o.mu.Lock()
+	o.closed = true
+	o.mu.Unlock()
+	o.closeOne.Do(func() { close(o.closedCh) })
+	return nil
+}
+func (o *controllableOutput) Closed() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.closed
+}
+
+func readUntilDone(t *testing.T, r librespot.Float32Reader) error {
+	t.Helper()
+	buf := make([]float32, 64)
+	for {
+		_, err := r.Read(buf)
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func waitOutputClosed(t *testing.T, out *controllableOutput) {
+	t.Helper()
+	select {
+	case <-out.closedCh:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for manageLoop to close output")
+	}
+}
+
+func TestStreamGenSeparatesStaleAndIncomingNotPlayingAndStop(t *testing.T) {
+	var (
+		outMu   sync.Mutex
+		outputs []*controllableOutput
+	)
+	p := &Player{
+		log:     &librespot.NullLogger{},
+		cmd:     make(chan playerCmd),
+		ev:      make(chan Event, 128),
+		done:    make(chan struct{}),
+		closing: make(chan struct{}),
+		newOutput: func(reader librespot.Float32Reader, _ float32) (output.Output, error) {
+			out := &controllableOutput{
+				closedCh: make(chan struct{}),
+				errCh:    make(chan error, 1),
+				reader:   reader,
+			}
+			outMu.Lock()
+			outputs = append(outputs, out)
+			outMu.Unlock()
+			return out, nil
+		},
+	}
+	go p.manageLoop()
+	t.Cleanup(p.Close)
+
+	latestOutput := func() *controllableOutput {
+		outMu.Lock()
+		defer outMu.Unlock()
+		return outputs[len(outputs)-1]
+	}
+
+	// 1) Stale NotPlaying (gen 1) vs incoming NotPlaying (gen 2) buffered together.
+	s1 := rampSource(16, 0, 0)
+	if err := p.SetPrimaryStream(s1, false, false); err != nil {
+		t.Fatalf("set s1 failed: %v", err)
+	}
+	gen1 := p.StreamGen()
+	out1 := latestOutput()
+	if err := readUntilDone(t, out1.reader); err == nil {
+		t.Fatal("expected EOF reading s1")
+	}
+	out1.errCh <- nil
+	waitOutputClosed(t, out1)
+	// Barrier so manageLoop has finished emitting gen 1's event before s2 installs.
+	_ = p.PositionMs()
+
+	s2 := rampSource(16, 100, 0)
+	if err := p.SetPrimaryStream(s2, false, false); err != nil {
+		t.Fatalf("set s2 failed: %v", err)
+	}
+	gen2 := p.StreamGen()
+	if gen2 <= gen1 {
+		t.Fatalf("expected gen2 > gen1, got %d <= %d", gen2, gen1)
+	}
+	out2 := latestOutput()
+	if err := readUntilDone(t, out2.reader); err == nil {
+		t.Fatal("expected EOF reading s2")
+	}
+	out2.errCh <- nil
+	waitOutputClosed(t, out2)
+	_ = p.PositionMs()
+
+	var staleNotPlaying, incomingNotPlaying int
+	for len(p.ev) > 0 {
+		ev := <-p.Receive()
+		if ev.Type == EventTypeNotPlaying {
+			if ev.StreamGen == gen1 {
+				staleNotPlaying++
+			} else if ev.StreamGen == gen2 {
+				incomingNotPlaying++
+			} else {
+				t.Fatalf("unexpected NotPlaying StreamGen %d (want %d or %d)", ev.StreamGen, gen1, gen2)
+			}
+		}
+	}
+	if staleNotPlaying == 0 || incomingNotPlaying == 0 {
+		t.Fatalf("expected both stale (gen %d: %d) and incoming (gen %d: %d) NotPlaying events", gen1, staleNotPlaying, gen2, incomingNotPlaying)
+	}
+
+	// 2) Stale Stop (gen 3) vs incoming Stop (gen 4) buffered together.
+	s3 := rampSource(64, 0, 0)
+	if err := p.SetPrimaryStream(s3, false, false); err != nil {
+		t.Fatalf("set s3 failed: %v", err)
+	}
+	gen3 := p.StreamGen()
+	err3 := errors.New("stale output failure")
+	out3 := latestOutput()
+	out3.errCh <- &SourceError{Source: s3, Err: err3}
+	waitOutputClosed(t, out3)
+	_ = p.PositionMs()
+
+	s4 := rampSource(64, 100, 0)
+	if err := p.SetPrimaryStream(s4, false, false); err != nil {
+		t.Fatalf("set s4 failed: %v", err)
+	}
+	gen4 := p.StreamGen()
+	err4 := errors.New("incoming output failure")
+	out4 := latestOutput()
+	out4.errCh <- &SourceError{Source: s4, Err: err4}
+	waitOutputClosed(t, out4)
+	_ = p.PositionMs()
+
+	var sawStaleStop, sawIncomingStop bool
+	for len(p.ev) > 0 {
+		ev := <-p.Receive()
+		if ev.Type == EventTypeStop {
+			switch ev.StreamGen {
+			case gen3:
+				if ev.Source != librespot.AudioSource(s3) || !errors.Is(ev.Err, err3) {
+					t.Fatalf("gen3 Stop mismatch: %+v", ev)
+				}
+				sawStaleStop = true
+			case gen4:
+				if ev.Source != librespot.AudioSource(s4) || !errors.Is(ev.Err, err4) {
+					t.Fatalf("gen4 Stop mismatch: %+v", ev)
+				}
+				sawIncomingStop = true
+			default:
+				t.Fatalf("unexpected Stop StreamGen %d", ev.StreamGen)
+			}
+		}
+	}
+	if !sawStaleStop || !sawIncomingStop {
+		t.Fatalf("sawStaleStop=%v sawIncomingStop=%v, want both true", sawStaleStop, sawIncomingStop)
+	}
+
+	// 3) Concurrent StreamGen reads while swapping primary streams under -race.
+	stopReaders := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			var prev uint64
+			for {
+				select {
+				case <-stopReaders:
+					return
+				default:
+					cur := p.StreamGen()
+					if cur < prev {
+						t.Errorf("StreamGen went backwards: %d -> %d", prev, cur)
+						return
+					}
+					prev = cur
+				}
+			}
+		})
+	}
+	for range 16 {
+		if err := p.SetPrimaryStream(rampSource(32, 0, 0), false, false); err != nil {
+			t.Fatalf("concurrent SetPrimaryStream failed: %v", err)
+		}
+		for len(p.ev) > 0 {
+			<-p.Receive()
+		}
+	}
+	close(stopReaders)
+	wg.Wait()
+}

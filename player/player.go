@@ -70,6 +70,9 @@ type Player struct {
 	volumeSteps uint32
 
 	startedPlaying time.Time
+
+	// streamGen counts primary streams set; written only by manageLoop, read from anywhere.
+	streamGen atomic.Uint64
 }
 
 type playerCmdType int
@@ -307,6 +310,10 @@ loop:
 					_ = out.Drop()
 				}
 
+				// Count before installing the source so events and StreamGen()
+				// reflect the new generation as soon as the output can read it.
+				p.streamGen.Add(1)
+
 				// set source
 				source.SetPrimary(data.source)
 				if data.paused {
@@ -326,9 +333,9 @@ loop:
 				cmd.resp <- nil
 
 				if data.paused {
-					p.emit(Event{Type: EventTypePause})
+					p.emit(Event{Type: EventTypePause, StreamGen: p.streamGen.Load()})
 				} else {
-					p.emit(Event{Type: EventTypePlay})
+					p.emit(Event{Type: EventTypePlay, StreamGen: p.streamGen.Load()})
 				}
 			case playerCmdPlay:
 				if out != nil {
@@ -337,7 +344,7 @@ loop:
 					} else {
 						paused = false
 						cmd.resp <- nil
-						p.emit(Event{Type: EventTypeResume})
+						p.emit(Event{Type: EventTypeResume, StreamGen: p.streamGen.Load()})
 					}
 				} else {
 					cmd.resp <- nil
@@ -349,7 +356,7 @@ loop:
 					} else {
 						paused = true
 						cmd.resp <- nil
-						p.emit(Event{Type: EventTypePause})
+						p.emit(Event{Type: EventTypePause, StreamGen: p.streamGen.Load()})
 					}
 				} else {
 					cmd.resp <- nil
@@ -364,7 +371,7 @@ loop:
 				}
 
 				cmd.resp <- struct{}{}
-				p.emit(Event{Type: EventTypeStop})
+				p.emit(Event{Type: EventTypeStop, StreamGen: p.streamGen.Load()})
 			case playerCmdSeek:
 				if out != nil {
 					if err := source.SetPositionMs(cmd.data.(int64)); err != nil {
@@ -427,14 +434,14 @@ loop:
 				if errors.As(err, &sourceErr) {
 					failedSource = sourceErr.Source
 				}
-				p.emit(Event{Type: EventTypeStop, Source: failedSource, Err: err})
+				p.emit(Event{Type: EventTypeStop, StreamGen: p.streamGen.Load(), Source: failedSource, Err: err})
 			} else {
 				// nil error means the output finished after a natural EOF: same
 				// flow as the source-done signal so the next track loads.
-				p.emit(Event{Type: EventTypeNotPlaying})
+				p.emit(Event{Type: EventTypeNotPlaying, StreamGen: p.streamGen.Load()})
 			}
 		case <-source.Done():
-			p.emit(Event{Type: EventTypeNotPlaying})
+			p.emit(Event{Type: EventTypeNotPlaying, StreamGen: p.streamGen.Load()})
 		}
 	}
 
@@ -456,6 +463,13 @@ func (p *Player) HasBeenPlayingFor() time.Duration {
 	}
 
 	return time.Since(p.startedPlaying)
+}
+
+// StreamGen identifies the primary stream currently set, counting up each time
+// one is set. Read it after SetPrimaryStream to learn the generation of the
+// stream just handed over; events carry the same value.
+func (p *Player) StreamGen() uint64 {
+	return p.streamGen.Load()
 }
 
 func (p *Player) Receive() <-chan Event {
