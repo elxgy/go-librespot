@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -46,6 +48,55 @@ func TestChunkedReaderConstructionCancellation(t *testing.T) {
 				t.Fatal("construction did not stop")
 			}
 		})
+	}
+}
+
+func TestNetworkPrefetchCloseWaitsForRequests(t *testing.T) {
+	started := make(chan struct{}, PrefetchCount)
+	var handlers sync.WaitGroup
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") == "bytes=0-1048575" {
+			w.Header().Set("Content-Range", "bytes 0-1048575/4194304")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(make([]byte, DefaultChunkSize))
+			return
+		}
+		handlers.Add(1)
+		defer handlers.Done()
+		started <- struct{}{}
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	reader, err := NewHttpChunkedReaderContext(context.Background(), &librespot.NullLogger{}, server.Client(), server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reader.ReadAt(make([]byte, 1), 0); err != nil {
+		t.Fatal(err)
+	}
+	for range PrefetchCount {
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("prefetch requests did not start")
+		}
+	}
+	done := make(chan struct{})
+	go func() { _ = reader.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("close did not wait for prefetch shutdown")
+	}
+	handlersDone := make(chan struct{})
+	go func() { handlers.Wait(); close(handlersDone) }()
+	select {
+	case <-handlersDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("server requests survived close")
+	}
+	if _, err := reader.ReadAt(make([]byte, 1), 0); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("read after close: %v", err)
 	}
 }
 
