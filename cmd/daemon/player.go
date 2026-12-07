@@ -674,6 +674,9 @@ func (p *AppPlayer) Run(ctx context.Context, apiRecv <-chan ApiRequest, mprisRec
 			if !ok {
 				continue
 			}
+			if !req.Claim() {
+				continue
+			}
 
 			if err := p.handleDealerRequest(ctx, req); err != nil {
 				p.app.log.WithError(err).Warn("failed handling dealer request")

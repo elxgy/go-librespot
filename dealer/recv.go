@@ -9,6 +9,7 @@ import (
 	"io"
 	"reflect"
 	"strings"
+	"sync"
 	"time"
 
 	connectpb "github.com/elxgy/go-librespot/proto/spotify/connectstate"
@@ -29,15 +30,46 @@ type requestReceiver struct {
 	c chan Request
 }
 
-type Request struct {
-	resp chan bool
+type requestState struct {
+	mu       sync.Mutex
+	deadline time.Time
+	claimed  bool
+	finished bool
+	resp     chan bool
+}
 
+type Request struct {
+	state        *requestState
 	MessageIdent string
 	Payload      RequestPayload
 }
 
+// Claim must be called immediately before applying a request. It succeeds once,
+// only before the deadline and before a reply or timeout has won.
+func (req Request) Claim() bool {
+	if req.state == nil {
+		return false
+	}
+	req.state.mu.Lock()
+	defer req.state.mu.Unlock()
+	if req.state.claimed || req.state.finished || !time.Now().Before(req.state.deadline) {
+		return false
+	}
+	req.state.claimed = true
+	return true
+}
+
 func (req Request) Reply(success bool) {
-	req.resp <- success
+	if req.state == nil {
+		return
+	}
+	req.state.mu.Lock()
+	defer req.state.mu.Unlock()
+	if req.state.finished || !time.Now().Before(req.state.deadline) {
+		return
+	}
+	req.state.finished = true
+	req.state.resp <- success
 }
 
 type RequestPayload struct {
@@ -217,6 +249,7 @@ func (d *Dealer) ReceiveMessage(uriPrefixes ...string) <-chan Message {
 }
 
 func (d *Dealer) handleRequest(rawMsg *RawMessage) {
+	deadline := time.Now().Add(dealerReplyTimeout)
 	//goland:noinspection GoImportUsedAsName
 	log := d.log.WithField("uri", rawMsg.MessageIdent)
 
@@ -241,33 +274,60 @@ func (d *Dealer) handleRequest(rawMsg *RawMessage) {
 		return
 	}
 
-	// Dispatch on its own goroutine: the recvLoop must never block on a slow
-	// or absent consumer, only on shutdown.
-	resp := make(chan bool, 1)
+	state := &requestState{deadline: deadline, resp: make(chan bool, 1)}
+	select {
+	case d.requestSlots <- struct{}{}:
+	default:
+		if err := d.sendReply(rawMsg.Key, false); err != nil {
+			log.WithError(err).Warn("failed sending overload reply")
+		}
+		return
+	}
+	d.requestWG.Add(1)
 	go func() {
+		defer d.requestWG.Done()
+		defer func() { <-d.requestSlots }()
+		defer func() { state.mu.Lock(); state.finished = true; state.mu.Unlock() }()
+		timer := time.NewTimer(time.Until(deadline))
+		defer timer.Stop()
+		request := Request{state: state, MessageIdent: rawMsg.MessageIdent, Payload: payload}
 		select {
-		case recv.c <- Request{
-			resp:         resp,
-			MessageIdent: rawMsg.MessageIdent,
-			Payload:      payload,
-		}:
+		case recv.c <- request:
+		case <-timer.C:
+			state.mu.Lock()
+			state.finished = true
+			state.mu.Unlock()
+			if err := d.sendReply(rawMsg.Key, false); err != nil {
+				log.WithError(err).Warn("failed sending timeout reply")
+			}
+			return
 		case <-d.done:
 			return
 		}
-
 		select {
-		case success := <-resp:
+		case success := <-state.resp:
 			if err := d.sendReply(rawMsg.Key, success); err != nil {
-				log.WithError(err).Error("failed sending dealer reply")
+				log.WithError(err).Warn("failed sending dealer reply")
 			}
-		case <-time.After(dealerReplyTimeout):
-			log.Warn("dealer request reply timed out")
+		case <-timer.C:
+			state.mu.Lock()
+			if state.finished {
+				state.mu.Unlock()
+				success := <-state.resp
+				if err := d.sendReply(rawMsg.Key, success); err != nil {
+					log.WithError(err).Warn("failed sending dealer reply")
+				}
+				return
+			}
+			state.finished = true
+			state.mu.Unlock()
 			if err := d.sendReply(rawMsg.Key, false); err != nil {
-				log.WithError(err).Error("failed sending dealer reply")
+				log.WithError(err).Warn("failed sending timeout reply")
 			}
 		case <-d.done:
 		}
 	}()
+
 }
 
 // A duplicate registration is a programming error, but the library must not

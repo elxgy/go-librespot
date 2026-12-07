@@ -21,6 +21,7 @@ const (
 
 	dealerMessageChanSize = 16
 	dealerReplyTimeout    = 30 * time.Second
+	dealerMaxRequests     = 32
 )
 
 var ErrDealerClosed = errors.New("dealer closed")
@@ -56,6 +57,8 @@ type Dealer struct {
 
 	requestReceivers     map[string]requestReceiver
 	requestReceiversLock sync.RWMutex
+	requestSlots         chan struct{}
+	requestWG            sync.WaitGroup
 }
 
 func NewDealer(log librespot.Logger, client *http.Client, dealerAddr librespot.GetAddressFunc, accessToken librespot.GetLogin5TokenFunc, baseCtx context.Context) *Dealer {
@@ -78,6 +81,7 @@ func NewDealer(log librespot.Logger, client *http.Client, dealerAddr librespot.G
 		accessToken:      accessToken,
 		done:             make(chan struct{}),
 		requestReceivers: map[string]requestReceiver{},
+		requestSlots:     make(chan struct{}, dealerMaxRequests),
 	}
 }
 
@@ -273,6 +277,7 @@ loop:
 		}
 	}
 
+	d.requestWG.Wait()
 	d.requestReceiversLock.RLock()
 	for _, recv := range d.requestReceivers {
 		close(recv.c)
