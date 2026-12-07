@@ -37,7 +37,8 @@ type Login5 struct {
 	loginOk           *pb.LoginOk
 	loginOkExp        time.Time
 	loginOkLock       sync.RWMutex
-	refreshMu         sync.Mutex
+	refreshOnce       sync.Once
+	refreshSlot       chan struct{}
 	lastForcedRefresh time.Time
 }
 
@@ -241,8 +242,13 @@ func (c *Login5) AccessToken() librespot.GetLogin5TokenFunc {
 
 		// Single-flight: serialize refreshes; double-check after acquiring in
 		// case another caller refreshed while we waited.
-		c.refreshMu.Lock()
-		defer c.refreshMu.Unlock()
+		c.refreshOnce.Do(func() { c.refreshSlot = make(chan struct{}, 1) })
+		select {
+		case c.refreshSlot <- struct{}{}:
+			defer func() { <-c.refreshSlot }()
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
 
 		if cachedToken, cached := c.cachedToken(force); cached {
 			return cachedToken, nil

@@ -71,6 +71,9 @@ func NewSpclient(ctx context.Context, log librespot.Logger, client *http.Client,
 }
 
 func (c *Spclient) innerRequest(ctx context.Context, method string, reqUrl *url.URL, query url.Values, header http.Header, body []byte) (*http.Response, error) {
+	if c.clientToken == "" {
+		return nil, fmt.Errorf("empty client token")
+	}
 	if query != nil {
 		reqUrl.RawQuery = query.Encode()
 	}
