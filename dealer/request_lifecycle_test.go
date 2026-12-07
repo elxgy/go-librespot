@@ -4,6 +4,11 @@ package dealer
 
 import (
 	"context"
+	"encoding/json"
+	"net/http/httptest"
+	"strings"
+
+	"github.com/coder/websocket"
 	"net/http"
 
 	librespot "github.com/elxgy/go-librespot"
@@ -97,4 +102,50 @@ func TestDeliveryAtDeadlineCannotBeClaimed(t *testing.T) {
 		d.Close()
 		d.requestWG.Wait()
 	})
+}
+
+func TestOverloadSendsFailureReply(t *testing.T) {
+	replies := make(chan Reply, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		_, data, err := conn.Read(ctx)
+		if err != nil {
+			return
+		}
+		var reply Reply
+		if json.Unmarshal(data, &reply) == nil {
+			replies <- reply
+		}
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := NewDealer(&librespot.NullLogger{}, &http.Client{}, nil, nil, context.Background())
+	d.conn = conn
+	d.requestReceivers["command"] = requestReceiver{c: make(chan Request)}
+	msg := &RawMessage{MessageIdent: "command", Key: "overload"}
+	msg.Payload.Compressed = []byte(`{}`)
+	for i := 0; i <= dealerMaxRequests; i++ {
+		d.handleRequest(msg)
+	}
+	select {
+	case reply := <-replies:
+		if reply.Key != "overload" || reply.Payload.Success {
+			t.Fatalf("unexpected reply: %+v", reply)
+		}
+	case <-ctx.Done():
+		t.Fatal("no overload reply")
+	}
+	d.Close()
+	d.requestWG.Wait()
 }
