@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 
+	"google.golang.org/protobuf/proto"
+
 	librespot "github.com/elxgy/go-librespot"
 	connectpb "github.com/elxgy/go-librespot/proto/spotify/connectstate"
 )
@@ -130,40 +132,77 @@ func (r *ContextResolver) loadPage(ctx context.Context, url string) (*connectpb.
 	return &contextPage, nil
 }
 
-func (r *ContextResolver) Page(ctx context.Context, idx int) ([]*connectpb.ContextTrack, error) {
-	for idx >= len(r.ctx.Pages) {
-		lastPage := r.ctx.Pages[len(r.ctx.Pages)-1]
-		if len(lastPage.NextPageUrl) == 0 {
+// PageFetch is an immutable snapshot of the next context-page request.
+type PageFetch struct {
+	Index int
+	URL   string
+	page  *connectpb.ContextPage
+}
 
-			return nil, io.EOF
+type PageResult struct {
+	request PageFetch
+	page    *connectpb.ContextPage
+}
+
+func (r *ContextResolver) NextPageFetch(idx int) (PageFetch, error) {
+	if idx < 0 || idx > len(r.ctx.Pages) {
+		return PageFetch{}, fmt.Errorf("invalid page index %d", idx)
+	}
+	if idx < len(r.ctx.Pages) {
+		page := r.ctx.Pages[idx]
+		if len(page.Tracks) > 0 {
+			return PageFetch{Index: idx, page: proto.Clone(page).(*connectpb.ContextPage)}, nil
 		}
+		if page.PageUrl == "" {
+			return PageFetch{}, fmt.Errorf("invalid empty page without url")
+		}
+		return PageFetch{Index: idx, URL: page.PageUrl}, nil
+	}
+	if idx == 0 || r.ctx.Pages[idx-1].NextPageUrl == "" {
+		return PageFetch{}, io.EOF
+	}
+	return PageFetch{Index: idx, URL: r.ctx.Pages[idx-1].NextPageUrl}, nil
+}
 
-		newPage, err := r.loadPage(ctx, lastPage.NextPageUrl)
+func (r *ContextResolver) FetchPage(ctx context.Context, req PageFetch) (PageResult, error) {
+	page := req.page
+	if page == nil {
+		var err error
+		page, err = r.loadPage(ctx, req.URL)
 		if err != nil {
-			return nil, fmt.Errorf("failed fetching next page: %w", err)
+			return PageResult{}, err
 		}
-
-		r.ctx.Pages = append(r.ctx.Pages, newPage)
 	}
+	return PageResult{request: req, page: proto.Clone(page).(*connectpb.ContextPage)}, nil
+}
 
-	page := r.ctx.Pages[idx]
-	if len(page.Tracks) == 0 {
-		if len(page.PageUrl) == 0 {
-			return nil, fmt.Errorf("invalid empty page without url")
-		}
-
-		newPage, err := r.loadPage(ctx, page.PageUrl)
-		if err != nil {
-			return nil, fmt.Errorf("failed fetching page: %w", err)
-		}
-
-		r.ctx.Pages[idx] = newPage
-		page = newPage
+func (r *ContextResolver) ApplyPage(result PageResult) ([]*connectpb.ContextTrack, error) {
+	expected, err := r.NextPageFetch(result.request.Index)
+	if err != nil || expected.URL != result.request.URL || (expected.page == nil) != (result.request.page == nil) {
+		return nil, fmt.Errorf("stale context page result")
 	}
-
-	if len(page.Tracks) == 0 {
-		r.log.Warnf("returning empty context page (%s) for %s", page.PageUrl, r.ctx.Uri)
+	page := proto.Clone(result.page).(*connectpb.ContextPage)
+	if result.request.Index == len(r.ctx.Pages) {
+		r.ctx.Pages = append(r.ctx.Pages, page)
+	} else {
+		r.ctx.Pages[result.request.Index] = page
 	}
-
 	return page.Tracks, nil
+}
+
+func (r *ContextResolver) Page(ctx context.Context, idx int) ([]*connectpb.ContextTrack, error) {
+	for i := len(r.ctx.Pages); i < idx; i++ {
+		if _, err := r.Page(ctx, i); err != nil {
+			return nil, err
+		}
+	}
+	req, err := r.NextPageFetch(idx)
+	if err != nil {
+		return nil, err
+	}
+	result, err := r.FetchPage(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return r.ApplyPage(result)
 }

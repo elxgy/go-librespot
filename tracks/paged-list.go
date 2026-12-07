@@ -70,6 +70,7 @@ type pagedList[T any] struct {
 	pages librespot.PageResolver[T]
 	list  []pagedListItem[T]
 	pos   int
+	epoch uint64
 }
 
 func newPagedList[T any](log librespot.Logger, pages librespot.PageResolver[T]) *pagedList[T] {
@@ -156,6 +157,7 @@ func (l *pagedList[T]) fetchNextPage(ctx context.Context) (int, error) {
 }
 
 func (l *pagedList[T]) clear() {
+	l.epoch++
 	l.list = nil
 	l.pos = -1
 }

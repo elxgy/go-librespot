@@ -50,6 +50,65 @@ func NewTrackListFromContext(ctx context.Context, log_ librespot.Logger, sp *spc
 	return tl, nil
 }
 
+type PageFetch struct {
+	owner   *List
+	epoch   uint64
+	request spclient.PageFetch
+}
+
+type PageResult struct {
+	fetch  PageFetch
+	result spclient.PageResult
+}
+
+// NextPageFetch snapshots an input for background fetch without extending the list.
+func (tl *List) NextPageFetch() (PageFetch, error) {
+	idx := 0
+	if n := len(tl.tracks.list); n > 0 {
+		idx = tl.tracks.list[n-1].pageIdx + 1
+	}
+	req, err := tl.ctx.NextPageFetch(idx)
+	if err != nil {
+		return PageFetch{}, err
+	}
+	return PageFetch{owner: tl, epoch: tl.tracks.epoch, request: req}, nil
+}
+
+func (f PageFetch) Index() int  { return f.request.Index }
+func (f PageFetch) URL() string { return f.request.URL }
+
+// FetchPage performs I/O without mutating the owning list or resolver.
+func (f PageFetch) FetchPage(ctx context.Context) (PageResult, error) {
+	result, err := f.owner.ctx.FetchPage(ctx, f.request)
+	if err != nil {
+		return PageResult{}, err
+	}
+	return PageResult{fetch: f, result: result}, nil
+}
+
+// ApplyPage must run on the list owner; stale and duplicate results are rejected.
+func (tl *List) ApplyPage(result PageResult) error {
+	if result.fetch.owner != tl || result.fetch.epoch != tl.tracks.epoch {
+		return fmt.Errorf("stale context page result")
+	}
+	next, err := tl.NextPageFetch()
+	if err != nil || next.request.Index != result.fetch.request.Index || next.request.URL != result.fetch.request.URL {
+		return fmt.Errorf("stale context page result")
+	}
+	items, err := tl.ctx.ApplyPage(result.result)
+	if err != nil {
+		return err
+	}
+	if len(items) == 0 {
+		return fmt.Errorf("loaded an empty page for %d", next.request.Index)
+	}
+	for i, item := range items {
+		tl.tracks.list = append(tl.tracks.list, pagedListItem[*connectpb.ContextTrack]{item: item, pageIdx: next.request.Index, itemIdx: i})
+	}
+	tl.extendPlaybackOrder()
+	return nil
+}
+
 func (tl *List) Metadata() map[string]string {
 	return tl.ctx.Metadata()
 }
