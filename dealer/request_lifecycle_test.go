@@ -149,3 +149,42 @@ func TestOverloadSendsFailureReply(t *testing.T) {
 	d.Close()
 	d.requestWG.Wait()
 }
+
+func TestHandleRequestDecodesRetainSessionOption(t *testing.T) {
+	d := NewDealer(&librespot.NullLogger{}, &http.Client{}, nil, nil, context.Background())
+	requests := make(chan Request, 2)
+	d.requestReceivers["hm://connect-state/v1/player/command"] = requestReceiver{c: requests}
+	defer func() {
+		d.Close()
+		d.requestWG.Wait()
+	}()
+
+	withSession := &RawMessage{MessageIdent: "hm://connect-state/v1/player/command", Key: "k1"}
+	withSession.Payload.Compressed = []byte(`{"message_id":7,"command":{"endpoint":"transfer","options":{"restore_paused":"resume","retain_session":"jam-session-42"}}}`)
+	d.handleRequest(withSession)
+
+	withoutSession := &RawMessage{MessageIdent: "hm://connect-state/v1/player/command", Key: "k2"}
+	withoutSession.Payload.Compressed = []byte(`{"message_id":8,"command":{"endpoint":"transfer","options":{"restore_paused":"pause"}}}`)
+	d.handleRequest(withoutSession)
+
+	got := map[uint32]Request{}
+	for range 2 {
+		select {
+		case req := <-requests:
+			if !req.Claim() {
+				t.Fatalf("failed claiming request %d", req.Payload.MessageId)
+			}
+			got[req.Payload.MessageId] = req
+			req.Reply(true)
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for dealer request")
+		}
+	}
+
+	if got[7].Payload.Command.Options.RetainSession != "jam-session-42" || got[7].Payload.Command.Options.RestorePaused != "resume" {
+		t.Fatalf("unexpected decoded options for message 7: %+v", got[7].Payload.Command.Options)
+	}
+	if got[8].Payload.Command.Options.RetainSession != "" || got[8].Payload.Command.Options.RestorePaused != "pause" {
+		t.Fatalf("unexpected decoded options for message 8: %+v", got[8].Payload.Command.Options)
+	}
+}
