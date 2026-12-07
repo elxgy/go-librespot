@@ -137,11 +137,8 @@ func (d *Dealer) Close() {
 	d.closeOnce.Do(func() {
 		close(d.done)
 
-		// Before cancelling, so the peer still gets a clean going-away frame:
-		// cancelling the context tears the websocket down abruptly.
-		d.closeConn(websocket.StatusGoingAway)
-
 		d.cancel()
+		d.closeConn(websocket.StatusGoingAway)
 	})
 }
 
@@ -263,7 +260,7 @@ loop:
 	case <-d.done:
 	default:
 		d.connMu.Lock()
-		if err := backoff.Retry(d.reconnect, backoff.WithContext(backoff.NewExponentialBackOff(), d.ctx)); err != nil {
+		if err := backoff.Retry(d.reconnect, backoff.WithContext(backoff.WithMaxRetries(backoff.NewExponentialBackOff(), 5), d.ctx)); err != nil {
 			d.log.WithError(err).Errorf("failed reconnecting dealer")
 			d.connMu.Unlock()
 
@@ -313,7 +310,9 @@ func (d *Dealer) sendReply(key string, success bool) error {
 }
 
 func (d *Dealer) reconnect() error {
-	if err := d.connect(d.ctx); err != nil {
+	ctx, cancel := context.WithTimeout(d.ctx, 30*time.Second)
+	defer cancel()
+	if err := d.connect(ctx); err != nil {
 		return err
 	}
 

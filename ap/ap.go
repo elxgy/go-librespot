@@ -256,6 +256,10 @@ func (ap *Accesspoint) connect(ctx context.Context, creds *pb.LoginCredentials) 
 		return err
 	}
 
+	conn := ap.conn
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopCancel()
+
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = ap.conn.SetDeadline(deadline)
 		defer func() { _ = ap.conn.SetDeadline(time.Time{}) }()
@@ -283,8 +287,8 @@ func (ap *Accesspoint) connect(ctx context.Context, creds *pb.LoginCredentials) 
 func (ap *Accesspoint) Close() {
 	ap.closeOnce.Do(func() {
 		close(ap.done)
-		ap.closeConn()
 		ap.cancel()
+		ap.closeConn()
 	})
 }
 
@@ -412,7 +416,7 @@ loop:
 	case <-ap.done:
 	default:
 		ap.connMu.Lock()
-		if err := backoff.Retry(ap.reconnect, backoff.WithContext(backoff.NewExponentialBackOff(), ap.ctx)); err != nil {
+		if err := backoff.Retry(ap.reconnect, backoff.WithContext(backoff.WithMaxRetries(backoff.NewExponentialBackOff(), 5), ap.ctx)); err != nil {
 			ap.log.WithError(err).Errorf("failed reconnecting accesspoint")
 			ap.connMu.Unlock()
 
@@ -470,11 +474,20 @@ func (ap *Accesspoint) reconnect() (err error) {
 		return backoff.Permanent(fmt.Errorf("cannot reconnect without APWelcome"))
 	}
 
-	if err = ap.connect(ap.ctx, &pb.LoginCredentials{
+	ctx, cancel := context.WithTimeout(ap.ctx, 30*time.Second)
+	defer cancel()
+	if err = ap.connect(ctx, &pb.LoginCredentials{
 		Typ:      ap.welcome.ReusableAuthCredentialsType,
 		Username: ap.welcome.CanonicalUsername,
 		AuthData: ap.welcome.ReusableAuthCredentials,
 	}); err != nil {
+		var loginErr *AccesspointLoginError
+		if errors.As(err, &loginErr) && loginErr.Message != nil {
+			switch loginErr.Message.GetErrorCode() {
+			case pb.ErrorCode_BadCredentials, pb.ErrorCode_PremiumAccountRequired, pb.ErrorCode_ExtraVerificationRequired, pb.ErrorCode_InvalidAppKey, pb.ErrorCode_ApplicationBanned:
+				return backoff.Permanent(err)
+			}
+		}
 		return err
 	}
 

@@ -3,6 +3,10 @@
 package dealer
 
 import (
+	"context"
+	"net/http"
+
+	librespot "github.com/elxgy/go-librespot"
 	"sync"
 	"testing"
 	"time"
@@ -44,5 +48,23 @@ func TestRequestClaimRejectsExpiredOrFinished(t *testing.T) {
 			t.Fatal("late reply accepted")
 		default:
 		}
+	}
+}
+
+func TestBlockedReceiverBoundsOutstandingRequests(t *testing.T) {
+	d := NewDealer(&librespot.NullLogger{}, &http.Client{}, nil, nil, context.Background())
+	d.requestReceivers["command"] = requestReceiver{c: make(chan Request)}
+	msg := &RawMessage{MessageIdent: "command"}
+	msg.Payload.Compressed = []byte(`{}`)
+	for i := 0; i < dealerMaxRequests+50; i++ {
+		d.handleRequest(msg)
+	}
+	if got := len(d.requestSlots); got != dealerMaxRequests {
+		t.Fatalf("got %d requests, want %d", got, dealerMaxRequests)
+	}
+	d.Close()
+	d.requestWG.Wait()
+	if got := len(d.requestSlots); got != 0 {
+		t.Fatalf("%d requests left after close", got)
 	}
 }
