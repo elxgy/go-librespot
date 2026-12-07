@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	librespot "github.com/elxgy/go-librespot"
 	"github.com/elxgy/go-librespot/output"
@@ -73,10 +74,11 @@ func newTestPlayer(t *testing.T, out *recordingOutput) *Player {
 	t.Helper()
 
 	p := &Player{
-		log:  &librespot.NullLogger{},
-		cmd:  make(chan playerCmd),
-		ev:   make(chan Event, 128),
-		done: make(chan struct{}),
+		log:     &librespot.NullLogger{},
+		cmd:     make(chan playerCmd),
+		ev:      make(chan Event, 128),
+		done:    make(chan struct{}),
+		closing: make(chan struct{}),
 		newOutput: func(reader librespot.Float32Reader, volume float32) (output.Output, error) {
 			out.source = reader.(*SwitchingAudioSource)
 			return out, nil
@@ -182,5 +184,20 @@ func TestSeekResumesOnlyWhilePlaying(t *testing.T) {
 	}
 	if !slices.Contains(callsAfter, "Drop") {
 		t.Fatalf("expected Drop during a paused seek, got calls=%v", callsAfter)
+	}
+}
+
+func TestCloseUnblocksFullEventChannel(t *testing.T) {
+	p := newTestPlayer(t, &recordingOutput{})
+	for range cap(p.ev) {
+		p.ev <- Event{Type: EventTypePlay}
+	}
+	p.Stop()
+	done := make(chan struct{})
+	go func() { p.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("close blocked behind full event channel")
 	}
 }

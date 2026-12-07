@@ -64,6 +64,7 @@ type Player struct {
 	cmd       chan playerCmd
 	ev        chan Event
 	done      chan struct{}
+	closing   chan struct{}
 	closeOnce sync.Once
 
 	volumeSteps uint32
@@ -209,9 +210,10 @@ func NewPlayer(opts *Options) (*Player, error) {
 			})
 		},
 
-		cmd:  make(chan playerCmd),
-		ev:   make(chan Event, 128),
-		done: make(chan struct{}),
+		cmd:     make(chan playerCmd),
+		ev:      make(chan Event, 128),
+		done:    make(chan struct{}),
+		closing: make(chan struct{}),
 	}
 	if opts.CountryCode != nil {
 		cc := *opts.CountryCode
@@ -235,6 +237,13 @@ func (p *Player) sendCmd(cmd playerCmd) bool {
 		return false
 	case p.cmd <- cmd:
 		return true
+	}
+}
+
+func (p *Player) emit(event Event) {
+	select {
+	case p.ev <- event:
+	case <-p.closing:
 	}
 }
 
@@ -310,9 +319,9 @@ loop:
 				cmd.resp <- nil
 
 				if data.paused {
-					p.ev <- Event{Type: EventTypePause}
+					p.emit(Event{Type: EventTypePause})
 				} else {
-					p.ev <- Event{Type: EventTypePlay}
+					p.emit(Event{Type: EventTypePlay})
 				}
 			case playerCmdPlay:
 				if out != nil {
@@ -321,7 +330,7 @@ loop:
 					} else {
 						paused = false
 						cmd.resp <- nil
-						p.ev <- Event{Type: EventTypeResume}
+						p.emit(Event{Type: EventTypeResume})
 					}
 				} else {
 					cmd.resp <- nil
@@ -333,7 +342,7 @@ loop:
 					} else {
 						paused = true
 						cmd.resp <- nil
-						p.ev <- Event{Type: EventTypePause}
+						p.emit(Event{Type: EventTypePause})
 					}
 				} else {
 					cmd.resp <- nil
@@ -348,7 +357,7 @@ loop:
 				}
 
 				cmd.resp <- struct{}{}
-				p.ev <- Event{Type: EventTypeStop}
+				p.emit(Event{Type: EventTypeStop})
 			case playerCmdSeek:
 				if out != nil {
 					if err := source.SetPositionMs(cmd.data.(int64)); err != nil {
@@ -411,14 +420,14 @@ loop:
 				if errors.As(err, &sourceErr) {
 					failedSource = sourceErr.Source
 				}
-				p.ev <- Event{Type: EventTypeStop, Source: failedSource, Err: err}
+				p.emit(Event{Type: EventTypeStop, Source: failedSource, Err: err})
 			} else {
 				// nil error means the output finished after a natural EOF: same
 				// flow as the source-done signal so the next track loads.
-				p.ev <- Event{Type: EventTypeNotPlaying}
+				p.emit(Event{Type: EventTypeNotPlaying})
 			}
 		case <-source.Done():
-			p.ev <- Event{Type: EventTypeNotPlaying}
+			p.emit(Event{Type: EventTypeNotPlaying})
 		}
 	}
 
@@ -448,6 +457,7 @@ func (p *Player) Receive() <-chan Event {
 
 func (p *Player) Close() {
 	p.closeOnce.Do(func() {
+		close(p.closing)
 		p.sendCmd(playerCmd{typ: playerCmdClose})
 	})
 	<-p.done
