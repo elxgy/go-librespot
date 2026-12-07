@@ -57,7 +57,7 @@ func TestResolvedEntryFromEpisodeExtractsCover(t *testing.T) {
 	ep := &metadatapb.Episode{
 		Name:       ptr("Episode"),
 		Show:       &metadatapb.Show{Name: ptr("Show")},
-		Duration: ptr(int32(2000)),
+		Duration:   ptr(int32(2000)),
 		CoverImage: &metadatapb.ImageGroup{Image: []*metadatapb.Image{imageWithId(defaultSize, []byte{7})}},
 	}
 	entry := resolvedEntryFromEpisode(ep)
