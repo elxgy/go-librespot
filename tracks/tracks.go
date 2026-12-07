@@ -22,8 +22,9 @@ type List struct {
 	// playbackOrder maps playback positions to context indices in the pagedList.
 	// The pagedList is NEVER mutated by shuffle — it always holds tracks in
 	// original context order. Only playbackOrder changes.
-	playbackOrder []int // playback position → context index
-	playbackPos   int   // current position in playback order (-1 = not started)
+	playbackOrder      []int // playback position → context index
+	playbackPos        int   // current position in playback order (-1 = not started)
+	detachedIncomplete bool
 
 	playingQueue       bool
 	queue              []*connectpb.ContextTrack
@@ -106,6 +107,7 @@ func (tl *List) ApplyPage(result PageResult) error {
 		tl.tracks.list = append(tl.tracks.list, pagedListItem[*connectpb.ContextTrack]{item: item, pageIdx: next.request.Index, itemIdx: i})
 	}
 	tl.extendPlaybackOrder()
+	tl.detachedIncomplete = true
 	return nil
 }
 
@@ -124,7 +126,7 @@ func (tl *List) ShuffleStartPos() int {
 
 // ensurePlaybackOrder loads all pages and builds the identity playback order if not yet built.
 func (tl *List) ensurePlaybackOrder(ctx context.Context) error {
-	if tl.playbackOrder != nil && tl.tracks.len() == len(tl.playbackOrder)+len(tl.dropped) {
+	if !tl.detachedIncomplete && tl.playbackOrder != nil && tl.tracks.len() == len(tl.playbackOrder)+len(tl.dropped) {
 		return nil
 	}
 
@@ -137,6 +139,7 @@ func (tl *List) ensurePlaybackOrder(ctx context.Context) error {
 	}
 
 	tl.buildPlaybackOrder()
+	tl.detachedIncomplete = false
 	return nil
 }
 

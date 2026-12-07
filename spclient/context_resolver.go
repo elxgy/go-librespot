@@ -181,6 +181,9 @@ func (r *ContextResolver) ApplyPage(result PageResult) ([]*connectpb.ContextTrac
 	if err != nil || expected.URL != result.request.URL || (expected.page == nil) != (result.request.page == nil) {
 		return nil, fmt.Errorf("stale context page result")
 	}
+	if result.page == nil || len(result.page.Tracks) == 0 {
+		return nil, fmt.Errorf("loaded an empty context page")
+	}
 	page := proto.Clone(result.page).(*connectpb.ContextPage)
 	if result.request.Index == len(r.ctx.Pages) {
 		r.ctx.Pages = append(r.ctx.Pages, page)

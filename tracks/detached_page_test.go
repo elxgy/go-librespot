@@ -65,3 +65,28 @@ func TestDetachedPageRejectsResultAfterReset(t *testing.T) {
 		t.Fatal("reset list accepted old result")
 	}
 }
+
+func TestDetachedPageDoesNotMarkRemainingPagesComplete(t *testing.T) {
+	ctx := &connectpb.Context{Uri: "spotify:playlist:test", Pages: []*connectpb.ContextPage{
+		{Tracks: []*connectpb.ContextTrack{{Uri: "spotify:track:0000000000000000000000"}}},
+		{Tracks: []*connectpb.ContextTrack{{Uri: "spotify:track:1111111111111111111111"}}},
+	}}
+	list, err := NewTrackListFromContext(context.Background(), &librespot.NullLogger{}, nil, ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetch, err := list.NextPageFetch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := fetch.FetchPage(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = list.ApplyPage(result); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(list.AllTracks(context.Background())); got != 2 {
+		t.Fatalf("loaded %d tracks, want 2", got)
+	}
+}
