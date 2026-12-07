@@ -171,7 +171,7 @@ func (d *Decoder) readChunk() (n int, err error) {
 	n, err = io.ReadFull(d.input, buf[:DataChunkSize])
 	vorbis.OggSyncWrote(&d.syncState, n)
 	if errors.Is(err, io.ErrUnexpectedEOF) {
-		return n, io.EOF
+		return n, nil
 	}
 	return n, err
 }

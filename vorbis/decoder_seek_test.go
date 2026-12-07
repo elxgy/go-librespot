@@ -31,3 +31,32 @@ func TestSeekNearEndAcceptsEOF(t *testing.T) {
 		t.Fatalf("seek near EOF: %v", err)
 	}
 }
+
+func TestReadDecodesFinalPartialChunkBeforeEOF(t *testing.T) {
+	data, err := os.ReadFile("testdata/sine.ogg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := io.NewSectionReader(bytes.NewReader(data), 0, int64(len(data)))
+	decoder, err := New(&librespot.NullLogger{}, input, &MetadataPage{}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer decoder.Close()
+
+	buf := make([]float32, 1024)
+	total := 0
+	for {
+		n, err := decoder.Read(buf)
+		total += n
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("read failed: %v", err)
+		}
+	}
+	if total == 0 {
+		t.Fatal("decoded zero samples from final partial chunk")
+	}
+}
