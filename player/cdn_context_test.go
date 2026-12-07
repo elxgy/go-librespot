@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -37,5 +38,44 @@ func TestCDNCandidatesShareCancellationWithoutQuarantine(t *testing.T) {
 	}
 	if len(p.cdnQuarantine) != 0 {
 		t.Fatal("cancelled host quarantined")
+	}
+}
+
+func TestCDNCandidatesShareOneConstructionDeadline(t *testing.T) {
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) }))
+	defer first.Close()
+	secondStarted := make(chan struct{})
+	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(secondStarted)
+		<-r.Context().Done()
+	}))
+	defer second.Close()
+	p := &Player{cdnQuarantine: make(map[string]time.Time)}
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() {
+		_, err := p.httpChunkedReaderFromStorageResolve(ctx, &librespot.NullLogger{}, second.Client(), &downloadpb.StorageResolveResponse{Result: downloadpb.StorageResolveResponse_CDN, Cdnurl: []string{first.URL, second.URL}})
+		result <- err
+	}()
+	select {
+	case <-secondStarted:
+	case <-time.After(time.Second):
+		t.Fatal("second candidate not attempted")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("second candidate did not stop")
+	}
+	secondURL, err := url.Parse(second.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := p.cdnQuarantine[secondURL.Host]; ok {
+		t.Fatal("cancelled candidate quarantined")
 	}
 }
