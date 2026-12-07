@@ -2,7 +2,12 @@
 
 package ap
 
-import "testing"
+import (
+	"context"
+	"errors"
+	librespot "github.com/elxgy/go-librespot"
+	"testing"
+)
 
 func TestConnectionGeneration(t *testing.T) {
 	p := &Accesspoint{}
@@ -24,5 +29,16 @@ func TestConnectionGeneration(t *testing.T) {
 	case <-p.GenerationDone():
 		t.Fatal("new generation already closed")
 	default:
+	}
+}
+
+func TestSendRejectsReplacedGeneration(t *testing.T) {
+	p := NewAccesspoint(&librespot.NullLogger{}, nil, "", context.Background())
+	defer p.Close()
+	old := p.GenerationDone()
+	p.invalidateGeneration()
+	p.renewGeneration()
+	if err := p.SendForGeneration(context.Background(), old, PacketTypePing, nil); !errors.Is(err, ErrAccesspointReconnected) {
+		t.Fatalf("got %v, want replacement error", err)
 	}
 }

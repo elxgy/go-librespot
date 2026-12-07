@@ -82,11 +82,12 @@ func (p *KeyProvider) warnInvalidSeq(seq uint32) {
 }
 
 type keyRequest struct {
-	ctx    context.Context
-	seq    uint32
-	gid    []byte
-	fileId []byte
-	resp   chan keyResponse
+	ctx        context.Context
+	generation <-chan struct{}
+	seq        uint32
+	gid        []byte
+	fileId     []byte
+	resp       chan keyResponse
 }
 
 type keyResponse struct {
@@ -156,7 +157,7 @@ func (p *KeyProvider) recvLoop() {
 			_ = binary.Write(&buf, binary.BigEndian, req.seq)
 			_ = binary.Write(&buf, binary.BigEndian, uint16(0))
 
-			if err := p.ap.Send(req.ctx, ap.PacketTypeRequestKey, buf.Bytes()); err != nil {
+			if err := p.ap.SendForGeneration(req.ctx, req.generation, ap.PacketTypeRequestKey, buf.Bytes()); err != nil {
 				p.takeRequest(req.seq)
 				req.resp <- keyResponse{err: fmt.Errorf("failed sending key request for file %s, gid: %s: %w",
 					hex.EncodeToString(req.fileId), librespot.GidToBase62(req.gid), err)}
@@ -176,7 +177,7 @@ func (p *KeyProvider) Request(ctx context.Context, gid []byte, fileId []byte) ([
 
 	p.startReceiving()
 
-	req := keyRequest{ctx: ctx, gid: gid, fileId: fileId, resp: make(chan keyResponse, 1)}
+	req := keyRequest{ctx: ctx, generation: generation, gid: gid, fileId: fileId, resp: make(chan keyResponse, 1)}
 	p.reqsMu.Lock()
 	req.seq = p.nextSeq
 	p.nextSeq++

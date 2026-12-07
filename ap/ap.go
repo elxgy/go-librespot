@@ -293,6 +293,15 @@ func (ap *Accesspoint) Close() {
 }
 
 func (ap *Accesspoint) Send(ctx context.Context, pktType PacketType, payload []byte) error {
+	return ap.send(ctx, nil, pktType, payload)
+}
+
+// SendForGeneration refuses to send a queued request on a replacement connection.
+func (ap *Accesspoint) SendForGeneration(ctx context.Context, generation <-chan struct{}, pktType PacketType, payload []byte) error {
+	return ap.send(ctx, generation, pktType, payload)
+}
+
+func (ap *Accesspoint) send(ctx context.Context, generation <-chan struct{}, pktType PacketType, payload []byte) error {
 	ap.connMu.RLock()
 	select {
 	case <-ap.done:
@@ -300,10 +309,23 @@ func (ap *Accesspoint) Send(ctx context.Context, pktType PacketType, payload []b
 		return ErrAccesspointClosed
 	default:
 	}
-
+	if generation != nil {
+		ap.generationMu.Lock()
+		valid := ap.generation == generation && !ap.generationClosed
+		ap.generationMu.Unlock()
+		if !valid {
+			ap.connMu.RUnlock()
+			return ErrAccesspointReconnected
+		}
+	}
 	encConn := ap.encConn
 	ap.connMu.RUnlock()
-
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if encConn == nil {
+		return ErrAccesspointClosed
+	}
 	if err := encConn.sendPacket(ctx, pktType, payload); err != nil {
 		select {
 		case <-ap.done:
@@ -312,7 +334,6 @@ func (ap *Accesspoint) Send(ctx context.Context, pktType PacketType, payload []b
 			return err
 		}
 	}
-
 	return nil
 }
 

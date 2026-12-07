@@ -14,10 +14,11 @@ import (
 )
 
 type hermesRequest struct {
-	ctx    context.Context
-	header *spotifypb.MercuryHeader
-	parts  [][]byte
-	seq    uint64
+	ctx        context.Context
+	generation <-chan struct{}
+	header     *spotifypb.MercuryHeader
+	parts      [][]byte
+	seq        uint64
 
 	resp chan hermesResponse
 }
@@ -164,7 +165,7 @@ func (c *Client) reqChanReq(req hermesRequest) {
 		_, _ = buf.Write(part)
 	}
 
-	if err := c.ap.Send(req.ctx, ap.PacketTypeMercuryReq, buf.Bytes()); err != nil {
+	if err := c.ap.SendForGeneration(req.ctx, req.generation, ap.PacketTypeMercuryReq, buf.Bytes()); err != nil {
 		c.takeRequest(req.seq)
 		req.resp <- hermesResponse{err: fmt.Errorf("failed sending mercury request: %w", err)}
 	}
@@ -226,7 +227,7 @@ func (c *Client) Request(ctx context.Context, method, uri string, fields map[str
 		parts = append(parts, payload[i:min(len(payload), i+0xffff)])
 	}
 
-	req := hermesRequest{ctx: ctx, resp: make(chan hermesResponse, 1)}
+	req := hermesRequest{ctx: ctx, generation: generation, resp: make(chan hermesResponse, 1)}
 	c.reqsMu.Lock()
 	req.seq = c.nextSeq
 	c.nextSeq++
