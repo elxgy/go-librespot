@@ -230,6 +230,42 @@ func TestPutConnectStateRawAndDelegation(t *testing.T) {
 		}
 	})
 
+	t.Run("accepted response read failure is not retried", func(t *testing.T) {
+		var calls atomic.Int32
+		c, _ := newTestSpclient(t, func(w http.ResponseWriter, _ *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Content-Length", "10")
+			_, _ = w.Write([]byte{1})
+		})
+		_, err := c.PutConnectStateRaw(context.Background(), "conn", reqProto.PutStateReason, wantReqBytes)
+		if err == nil || calls.Load() != 1 {
+			t.Fatalf("got error %v and %d calls", err, calls.Load())
+		}
+	})
+
+	t.Run("bodyless 429 retains cooldown", func(t *testing.T) {
+		var calls atomic.Int32
+		c, _ := newTestSpclient(t, func(w http.ResponseWriter, _ *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Retry-After", "17")
+			w.WriteHeader(http.StatusTooManyRequests)
+		})
+		_, err := c.PutConnectStateRaw(context.Background(), "conn", reqProto.PutStateReason, wantReqBytes)
+		var rateErr *RateLimitedError
+		if !errors.As(err, &rateErr) || rateErr.RetryAfter != 17*time.Second || calls.Load() != 1 {
+			t.Fatalf("got error %v and %d calls", err, calls.Load())
+		}
+	})
+
+	t.Run("legacy 200 ignores malformed response", func(t *testing.T) {
+		c, _ := newTestSpclient(t, func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte{0xff})
+		})
+		if err := c.PutConnectState(context.Background(), "conn", reqProto); err != nil {
+			t.Fatalf("legacy PUT failed: %v", err)
+		}
+	})
+
 	t.Run("400 fails permanently without retry", func(t *testing.T) {
 		var calls atomic.Int32
 		c, _ := newTestSpclient(t, func(w http.ResponseWriter, _ *http.Request) {
