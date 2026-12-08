@@ -99,6 +99,7 @@ func (d *Dealer) queueReply(life *dealerConnection, key string, success bool) {
 	case <-life.ctx.Done():
 	case life.replies <- dealerReply{key: key, success: success}:
 	default:
+		d.log.Warn("dealer reply queue is full; closing connection")
 		life.invalidate()
 		if life.conn != nil {
 			_ = life.conn.CloseNow()
@@ -121,6 +122,9 @@ func (d *Dealer) replyLoop(life *dealerConnection) {
 				cancel()
 			}
 			if err != nil {
+				if life.ctx.Err() == nil {
+					d.log.WithError(err).Warn("failed sending dealer reply; closing connection")
+				}
 				life.invalidate()
 				_ = life.conn.CloseNow()
 				return
