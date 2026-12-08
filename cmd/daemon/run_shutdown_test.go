@@ -109,14 +109,22 @@ func (s *daemonRunSession) Close() {
 
 type daemonPassiveOutput struct {
 	reader    *audio.HttpChunkedReader
+	source    librespot.Float32Reader
 	errCh     chan error
 	closed    atomic.Bool
 	cancelled atomic.Bool
 }
 
 type daemonOutputGate struct {
-	entered chan struct{}
-	release chan struct{}
+	entered               chan struct{}
+	release               chan struct{}
+	outputOnce            sync.Once
+	stallSecondFirstRange bool
+	firstRangeCount       atomic.Int32
+	nextRangeStarted      chan struct{}
+	nextRangeCanceled     chan struct{}
+	nextRangeStartedOnce  sync.Once
+	nextRangeCanceledOnce sync.Once
 }
 
 func (o *daemonPassiveOutput) Pause() error            { return nil }
@@ -209,7 +217,7 @@ func newDaemonRunFixture(t *testing.T, gate *daemonOutputGate) (*AppPlayer, <-ch
 	trackAny, err := anypb.New(&metadatapb.Track{
 		Gid:      gid,
 		Name:     proto.String("shutdown fixture"),
-		Duration: proto.Int32(10_000),
+		Duration: proto.Int32(120_000),
 		Artist:   []*metadatapb.Artist{{Name: proto.String("fixture artist")}},
 		Album: &metadatapb.Album{
 			Name: proto.String("fixture album"),
@@ -254,6 +262,12 @@ func newDaemonRunFixture(t *testing.T, gate *daemonOutputGate) (*AppPlayer, <-ch
 			return
 		}
 		if start == 0 {
+			if gate != nil && gate.stallSecondFirstRange && gate.firstRangeCount.Add(1) > 1 {
+				gate.nextRangeStartedOnce.Do(func() { close(gate.nextRangeStarted) })
+				<-r.Context().Done()
+				gate.nextRangeCanceledOnce.Do(func() { close(gate.nextRangeCanceled) })
+				return
+			}
 			daemonRange(w, start, cdnTotal, firstChunk)
 			return
 		}
@@ -313,13 +327,16 @@ func newDaemonRunFixture(t *testing.T, gate *daemonOutputGate) (*AppPlayer, <-ch
 	playerInstance, err := player.NewPlayer(&player.Options{
 		Log: &librespot.NullLogger{}, Spclient: sp, Events: appEvents,
 		CountryCode: daemonString("US"),
-		NewOutput: func(librespot.Float32Reader, float32) (output.Output, error) {
+		NewOutput: func(source librespot.Float32Reader, _ float32) (output.Output, error) {
 			if gate != nil {
-				close(gate.entered)
-				<-gate.release
+				gate.outputOnce.Do(func() {
+					close(gate.entered)
+					<-gate.release
+				})
 			}
 			runOutput := &daemonPassiveOutput{
 				reader: <-appEvents.readers,
+				source: source,
 				errCh:  make(chan error, 1),
 			}
 			outputCreated <- runOutput
@@ -345,7 +362,7 @@ func newDaemonRunFixture(t *testing.T, gate *daemonOutputGate) (*AppPlayer, <-ch
 	sess := &daemonRunSession{client: sp, dealer: dealerClient, ap: accesspoint, events: appEvents}
 
 	playlistURI := "spotify:playlist:0000000000000000000000"
-	trackA := &connectpb.ContextTrack{Uri: "spotify:track:0000000000000000000001", Metadata: map[string]string{}}
+	trackA := &connectpb.ContextTrack{Uri: trackURI, Metadata: map[string]string{}}
 	trackB := &connectpb.ContextTrack{Uri: trackURI, Metadata: map[string]string{}}
 	trackList, err := tracks.NewTrackListFromContext(context.Background(), &librespot.NullLogger{}, sp, &connectpb.Context{
 		Uri:      playlistURI,
@@ -462,6 +479,128 @@ func TestRunCloseCancelsLoadAndStalledPrefetchBeforeOutputShutdown(t *testing.T)
 	}
 	if appPlayer.primaryStream != nil || appPlayer.secondaryStream != nil {
 		t.Fatal("cleanup did not detach the owned streams")
+	}
+}
+
+func TestRunCloseCancelsNextTrackLoadAfterNaturalEOF(t *testing.T) {
+	gate := &daemonOutputGate{
+		entered:               make(chan struct{}),
+		release:               make(chan struct{}),
+		stallSecondFirstRange: true,
+		nextRangeStarted:      make(chan struct{}),
+		nextRangeCanceled:     make(chan struct{}),
+	}
+	appPlayer, stalledRanges, _, outputCreated := newDaemonRunFixture(t, gate)
+	apiRecv := make(chan ApiRequest)
+	apiDone := make(chan apiResponse, 1)
+	go appPlayer.Run(context.Background(), apiRecv, nil)
+
+	for range audio.PrefetchCount {
+		select {
+		case index := <-stalledRanges:
+			if index == 0 {
+				t.Fatalf("stalled range index = 0, want a later range")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("prefetch did not issue its later HTTP ranges")
+		}
+	}
+	apiRecv <- ApiRequest{Type: ApiRequestTypeNext, Data: ApiRequestDataNext{}, resp: apiDone}
+	select {
+	case <-gate.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not create the active output")
+	}
+	close(gate.release)
+	select {
+	case result := <-apiDone:
+		if result.err != nil {
+			t.Fatalf("initial track load failed: %v", result.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not finish loading the initial track")
+	}
+	var activeOutput *daemonPassiveOutput
+	select {
+	case activeOutput = <-outputCreated:
+	case <-time.After(2 * time.Second):
+		t.Fatal("initial output was not created")
+	}
+	stream := appPlayer.primaryStream
+	if stream == nil {
+		t.Fatal("initial track stream is nil")
+	}
+	activeOutput.errCh <- &output.OutputError{
+		Source:       stream.Source,
+		StreamGen:    appPlayer.player.StreamGen(),
+		CompletionID: 1,
+		Err:          io.EOF,
+	}
+	select {
+	case <-gate.nextRangeStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("natural EOF did not start the next track's stalled HTTP request")
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		appPlayer.Close()
+		close(closed)
+	}()
+	select {
+	case <-gate.nextRangeCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not cancel the next-track HTTP request promptly")
+	}
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not wait for the Run owner to finish")
+	}
+}
+
+func TestDealerLogoutReturnsWhenRunIsCanceled(t *testing.T) {
+	p := &AppPlayer{
+		app:    &App{log: &librespot.NullLogger{}},
+		sess:   &daemonRunSession{},
+		logout: make(chan *AppPlayer),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- p.handleDealerMessage(ctx, dealer.Message{Uri: "hm://connect-state/v1/connect/logout"})
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("logout returned before cancellation with no receiver: %v", err)
+	case <-time.After(10 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("logout handler returned error after cancellation: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("logout handler remained blocked after Run cancellation")
+	}
+}
+
+func TestLogoutRequestDeliversWhenReceiverIsAvailable(t *testing.T) {
+	p := &AppPlayer{logout: make(chan *AppPlayer)}
+	received := make(chan *AppPlayer, 1)
+	go func() { received <- <-p.logout }()
+	if !p.requestLogout(context.Background()) {
+		t.Fatal("logout request was not delivered")
+	}
+	select {
+	case got := <-received:
+		if got != p {
+			t.Fatalf("received player %p, want %p", got, p)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("logout receiver did not get the request")
 	}
 }
 
