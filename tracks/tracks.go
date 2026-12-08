@@ -292,7 +292,7 @@ func (tl *List) UpcomingTracks(ctx context.Context, n int) []*connectpb.Provided
 	}
 
 	// Playback order tracks after current position
-	if tl.playbackOrder != nil && tl.playbackPos >= 0 {
+	if tl.hasUpcomingOrder() {
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 
@@ -332,7 +332,7 @@ func (tl *List) UpcomingTracksLoaded(n int) []*connectpb.ProvidedTrack {
 		}
 	}
 
-	if tl.playbackOrder != nil && tl.playbackPos >= 0 {
+	if tl.hasUpcomingOrder() {
 		loaded := tl.tracks.len()
 		for i := tl.playbackPos + 1; i < len(tl.playbackOrder) && len(tracks) < n; i++ {
 			ctxIdx := tl.playbackOrder[i]
@@ -418,7 +418,7 @@ func (tl *List) NextTracks(ctx context.Context, nextHint []*connectpb.ContextTra
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 
-		if tl.playbackOrder != nil && tl.playbackPos >= 0 {
+		if tl.hasUpcomingOrder() {
 			for i := tl.playbackPos + 1; i < len(tl.playbackOrder) && len(tracks) < maxT; i++ {
 				ctxIdx := tl.playbackOrder[i]
 				track, err := tl.contextTrackAt(ctx, ctxIdx)
@@ -480,7 +480,7 @@ func (tl *List) NextTracksLoaded(nextHint []*connectpb.ContextTrack) []*connectp
 	}
 
 	loaded := tl.tracks.len()
-	if tl.playbackOrder != nil && tl.playbackPos >= 0 {
+	if tl.hasUpcomingOrder() {
 		for i := tl.playbackPos + 1; i < len(tl.playbackOrder) && len(tracks) < maxT; i++ {
 			ctxIdx := tl.playbackOrder[i]
 			if ctxIdx >= loaded {
@@ -543,6 +543,23 @@ func (tl *List) CurrentTrack() *connectpb.ProvidedTrack {
 	return librespot.ContextTrackToProvidedTrack(tl.ctx.Type(), item)
 }
 
+func (tl *List) hasUpcomingOrder() bool {
+	return tl.playbackOrder != nil && (tl.playbackPos >= 0 || (tl.playingQueue && tl.playbackPos == -1))
+}
+
+// GoBeforeStart positions playback before the first context track.
+func (tl *List) GoBeforeStart(ctx context.Context) bool {
+	if err := tl.ensurePlaybackOrder(ctx); err != nil {
+		tl.log.WithError(err).Error("failed building playback order for go before start")
+		return false
+	}
+	if len(tl.playbackOrder) == 0 {
+		return false
+	}
+	tl.playbackPos = -1
+	return true
+}
+
 func (tl *List) GoStart(ctx context.Context) bool {
 	if err := tl.ensurePlaybackOrder(ctx); err != nil {
 		tl.log.WithError(err).Error("failed building playback order for go start")
@@ -565,7 +582,7 @@ func (tl *List) PeekNext(ctx context.Context) *connectpb.ContextTrack {
 	}
 
 	// Look ahead in playback order
-	if tl.playbackOrder != nil && tl.playbackPos >= 0 {
+	if tl.hasUpcomingOrder() {
 		nextPos := tl.playbackPos + 1
 		if nextPos < len(tl.playbackOrder) {
 			ctxIdx := tl.playbackOrder[nextPos]
@@ -595,7 +612,7 @@ func (tl *List) PeekNextLoaded() *connectpb.ContextTrack {
 		return tl.queue[0]
 	}
 
-	if tl.playbackOrder != nil && tl.playbackPos >= 0 {
+	if tl.hasUpcomingOrder() {
 		nextPos := tl.playbackPos + 1
 		if nextPos < len(tl.playbackOrder) {
 			ctxIdx := tl.playbackOrder[nextPos]
@@ -750,7 +767,7 @@ func (tl *List) ReorderUpNext(from, to int) bool {
 	if from < q || to < q {
 		return false
 	}
-	if tl.playbackOrder == nil || tl.playbackPos < 0 {
+	if !tl.hasUpcomingOrder() {
 		return false
 	}
 	f := tl.playbackPos + 1 + (from - q)
@@ -777,7 +794,7 @@ func (tl *List) RemoveUpNext(index int) bool {
 	if index < q {
 		return tl.RemoveFromQueue(index)
 	}
-	if tl.playbackOrder == nil || tl.playbackPos < 0 {
+	if !tl.hasUpcomingOrder() {
 		return false
 	}
 	pos := tl.playbackPos + 1 + (index - q)
