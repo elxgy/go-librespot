@@ -1,6 +1,7 @@
 package output
 
 import (
+	"errors"
 	"fmt"
 
 	librespot "github.com/elxgy/go-librespot"
@@ -32,6 +33,46 @@ type Output interface {
 
 	// Close closes the output.
 	Close() error
+}
+
+type StreamIdentity interface {
+	StreamIdentity() (librespot.AudioSource, uint64)
+}
+
+type readOrigin interface {
+	ReadOrigin() (librespot.AudioSource, uint64, uint64)
+}
+
+type OutputError struct {
+	Source       librespot.AudioSource
+	StreamGen    uint64
+	CompletionID uint64
+	Err          error
+}
+
+func (e *OutputError) Error() string { return e.Err.Error() }
+func (e *OutputError) Unwrap() error { return e.Err }
+func (e *OutputError) StreamIdentity() (librespot.AudioSource, uint64) {
+	return e.Source, e.StreamGen
+}
+
+func TagOutputError(reader librespot.Float32Reader, err error) error {
+	if err == nil {
+		return nil
+	}
+	var tagged StreamIdentity
+	if errors.As(err, &tagged) {
+		return err
+	}
+	origin, ok := reader.(readOrigin)
+	if !ok {
+		return err
+	}
+	source, generation, completionID := origin.ReadOrigin()
+	if source == nil || generation == 0 {
+		return err
+	}
+	return &OutputError{Source: source, StreamGen: generation, CompletionID: completionID, Err: err}
 }
 
 type NewOutputOptions struct {

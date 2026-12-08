@@ -5,6 +5,7 @@ import (
 	"io"
 	"math"
 	"sync"
+	"sync/atomic"
 
 	librespot "github.com/elxgy/go-librespot"
 )
@@ -20,28 +21,51 @@ const maxSampleValue = float32(0x7fff) / float32(0x8000)
 // available when the end of a track is discovered.
 const lookaheadHeadroom = 8 * 1024
 
-// SourceError tags a read failure with the audio source that produced it.
+// SourceError tags a read failure with the audio source and generation that produced it.
 // The output loop reads the current source while the manage loop may replace
 // it at any time, so by the time a failure is handled the slot can name a
 // different (healthy) track: without the tag the embedder cannot tell a
 // stale failure for a superseded track from a live one and reloads whatever
 // happens to be current. Error() reports the inner message verbatim so log
-// lines and errors.Is/As matching behave exactly as before.
+// lines and errors.Is/As matching behave as before.
 type SourceError struct {
-	Source librespot.AudioSource
-	Err    error
+	Source       librespot.AudioSource
+	StreamGen    uint64
+	CompletionID uint64
+	Err          error
 }
 
 func (e *SourceError) Error() string { return e.Err.Error() }
 func (e *SourceError) Unwrap() error { return e.Err }
+
+func (e *SourceError) StreamIdentity() (librespot.AudioSource, uint64) {
+	return e.Source, e.StreamGen
+}
+
+type SourceCompletion struct {
+	Source    librespot.AudioSource
+	StreamGen uint64
+	ID        uint64
+}
+
+type readOrigin struct {
+	source       librespot.AudioSource
+	streamGen    uint64
+	completionID uint64
+}
 
 type SwitchingAudioSource struct {
 	source map[bool]librespot.AudioSource
 	which  bool
 	cond   *sync.Cond
 
-	done        chan struct{}
-	eofReported bool
+	done         chan struct{}
+	completions  chan struct{}
+	pendingDone  []SourceCompletion
+	generation   map[bool]uint64
+	completed    map[bool]SourceCompletion
+	nextDoneID   uint64
+	lastReadInfo atomic.Pointer[readOrigin]
 
 	// Crossfade state. When crossfadeSamples is zero the source behaves
 	// exactly as it did before crossfade support was introduced.
@@ -57,6 +81,8 @@ type SwitchingAudioSource struct {
 	bufStart         int       // ring read index
 	bufLen           int       // samples currently buffered
 	primaryEOF       bool      // primary decoder returned EOF, ring holds its tail
+	primaryEOFSource librespot.AudioSource
+	primaryEOFGen    uint64
 	pendingErr       error     // non-EOF read error, delivered once the ring drains
 	fading           bool      // mixing ring tail (fade out) with primary slot (fade in)
 	fadeTotal        int       // samples of tail at fade start, gain ramp length
@@ -83,6 +109,9 @@ func NewSwitchingAudioSource(crossfadeSamples int) *SwitchingAudioSource {
 		source:           map[bool]librespot.AudioSource{},
 		cond:             sync.NewCond(&sync.Mutex{}),
 		done:             make(chan struct{}, 1),
+		completions:      make(chan struct{}, 1),
+		generation:       make(map[bool]uint64),
+		completed:        make(map[bool]SourceCompletion),
 		crossfadeSamples: crossfadeSamples,
 	}
 
@@ -96,8 +125,28 @@ func NewSwitchingAudioSource(crossfadeSamples int) *SwitchingAudioSource {
 
 func (s *SwitchingAudioSource) SetPrimary(source librespot.AudioSource) {
 	s.cond.L.Lock()
-	var displaced librespot.AudioSource
+	gen := s.generation[s.which]
+	if source != s.source[s.which] {
+		gen++
+	}
+	displaced := s.setPrimaryLocked(source, gen)
+	s.cond.L.Unlock()
+	if displaced != nil && displaced != source {
+		closeDetached(displaced)
+	}
+}
 
+func (s *SwitchingAudioSource) setPrimary(source librespot.AudioSource, generation uint64) {
+	s.cond.L.Lock()
+	displaced := s.setPrimaryLocked(source, generation)
+	s.cond.L.Unlock()
+	if displaced != nil && displaced != source {
+		closeDetached(displaced)
+	}
+}
+
+func (s *SwitchingAudioSource) setPrimaryLocked(source librespot.AudioSource, generation uint64) librespot.AudioSource {
+	var displaced librespot.AudioSource
 	// After a crossfade begins, the incoming source has already been promoted
 	// to the primary slot. The embedder acknowledges the very same transition
 	// by re-setting the source it was told is now playing: that must not
@@ -108,11 +157,13 @@ func (s *SwitchingAudioSource) SetPrimary(source librespot.AudioSource) {
 		s.resetCrossfade()
 		displaced = s.source[s.which]
 		s.source[s.which] = source
-		select {
-		case <-s.done:
-		default:
-		}
 	}
+	s.resetCompletionLocked(s.which)
+	select {
+	case <-s.done:
+	default:
+	}
+	s.generation[s.which] = generation
 
 	// If the same source was also prefetched into the secondary slot (e.g. a
 	// manual skip straight to the prefetched track), drop the alias: switching
@@ -121,27 +172,35 @@ func (s *SwitchingAudioSource) SetPrimary(source librespot.AudioSource) {
 		delete(s.source, !s.which)
 	}
 
-	s.eofReported = false
 	s.cond.Broadcast()
-	s.cond.L.Unlock()
-
-	// Close the displaced decoder off this goroutine (see closeDetached):
-	// decoder Close waits on the decoder's own lock, which an in-flight
-	// Read holds for as long as the decode+network read takes.
-	if displaced != nil && displaced != source {
-		closeDetached(displaced)
-	}
+	return displaced
 }
 
 func (s *SwitchingAudioSource) SetSecondary(source librespot.AudioSource) {
 	s.cond.L.Lock()
 	old := s.source[!s.which]
 	s.source[!s.which] = source
+	s.resetCompletionLocked(!s.which)
+	s.generation[!s.which] = s.generation[s.which] + 1
 	s.cond.Broadcast()
 	s.cond.L.Unlock()
 
 	if old != nil && old != source {
 		closeDetached(old)
+	}
+}
+
+func (s *SwitchingAudioSource) resetCompletionLocked(slot bool) {
+	previous := s.completed[slot]
+	s.completed[slot] = SourceCompletion{}
+	if previous.ID != 0 {
+		pending := s.pendingDone[:0]
+		for _, completion := range s.pendingDone {
+			if completion.ID != previous.ID {
+				pending = append(pending, completion)
+			}
+		}
+		s.pendingDone = pending
 	}
 }
 
@@ -163,6 +222,26 @@ func (s *SwitchingAudioSource) Done() <-chan struct{} {
 	return s.done
 }
 
+func (s *SwitchingAudioSource) Completions() <-chan struct{} {
+	return s.completions
+}
+
+func (s *SwitchingAudioSource) TakeCompletions() []SourceCompletion {
+	s.cond.L.Lock()
+	completions := s.pendingDone
+	s.pendingDone = nil
+	s.cond.L.Unlock()
+	return completions
+}
+
+func (s *SwitchingAudioSource) ReadOrigin() (librespot.AudioSource, uint64, uint64) {
+	origin := s.lastReadInfo.Load()
+	if origin == nil {
+		return nil, 0, 0
+	}
+	return origin.source, origin.streamGen, origin.completionID
+}
+
 func (s *SwitchingAudioSource) Read(p []float32) (n int, err error) {
 	if s.crossfadeSamples > 0 {
 		return s.readCrossfade(p)
@@ -174,6 +253,7 @@ func (s *SwitchingAudioSource) Read(p []float32) (n int, err error) {
 func (s *SwitchingAudioSource) readDirect(p []float32) (n int, err error) {
 	var source librespot.AudioSource
 	var which bool
+	var generation uint64
 	for {
 		s.cond.L.Lock()
 		for s.source[s.which] == nil {
@@ -181,6 +261,8 @@ func (s *SwitchingAudioSource) readDirect(p []float32) (n int, err error) {
 		}
 		source = s.source[s.which]
 		which = s.which
+		generation = s.generation[which]
+		s.lastReadInfo.Store(&readOrigin{source: source, streamGen: generation})
 		s.cond.L.Unlock()
 
 		// Read without holding the lock: the decoder can block for a long
@@ -189,7 +271,7 @@ func (s *SwitchingAudioSource) readDirect(p []float32) (n int, err error) {
 		n, err = source.Read(p)
 
 		s.cond.L.Lock()
-		if s.source[which] == source {
+		if s.source[which] == source && s.generation[which] == generation {
 			break
 		}
 		// The source was replaced or closed while reading.
@@ -214,11 +296,12 @@ func (s *SwitchingAudioSource) readDirect(p []float32) (n int, err error) {
 		// notify this source is done. Non-blocking: if done already has
 		// a pending value, manageLoop hasn't consumed it yet so another
 		// EventTypeNotPlaying would be redundant.
-		s.reportDone()
+		completion := s.reportDone(which, source, generation)
+		s.lastReadInfo.Store(&readOrigin{source: source, streamGen: generation, completionID: completion.ID})
 
 		// if there's no other source just let the EOF through
 		if s.source[!which] == nil {
-			return n, err
+			return n, io.EOF
 		}
 
 		// delete current source and switch to the other one
@@ -232,7 +315,7 @@ func (s *SwitchingAudioSource) readDirect(p []float32) (n int, err error) {
 		// The slot still names this source, so the failure is live:
 		// tag it so the embedder can tell it apart from a stale
 		// failure for a track that has since been replaced.
-		return n, &SourceError{Source: source, Err: err}
+		return n, &SourceError{Source: source, StreamGen: generation, Err: err}
 	}
 
 	return n, nil
@@ -276,6 +359,8 @@ func (s *SwitchingAudioSource) readCrossfade(p []float32) (n int, err error) {
 				break
 			}
 			which := s.which
+			generation := s.generation[which]
+			s.lastReadInfo.Store(&readOrigin{source: src, streamGen: generation})
 
 			// Cap the read to the ring's free capacity so the copy below
 			// never discards samples. Computed under the lock; bufLen only
@@ -286,7 +371,7 @@ func (s *SwitchingAudioSource) readCrossfade(p []float32) (n int, err error) {
 			nn, rerr := src.Read(s.scratch[:readCap])
 			s.cond.L.Lock()
 
-			if s.source[which] != src {
+			if s.source[which] != src || s.generation[which] != generation {
 				// The source was replaced mid-read; discard the data and
 				// re-evaluate the (possibly new) state on the next loop.
 				continue
@@ -299,11 +384,13 @@ func (s *SwitchingAudioSource) readCrossfade(p []float32) (n int, err error) {
 				// desynchronize channels during the fade.
 				s.bufLen -= s.bufLen % Channels
 				s.primaryEOF = true
+				s.primaryEOFSource = src
+				s.primaryEOFGen = generation
 			} else if rerr != nil {
 				// Deliver buffered audio first; the error surfaces once the
 				// ring drains, mirroring how the original path returned data
 				// alongside errors.
-				s.pendingErr = &SourceError{Source: src, Err: rerr}
+				s.pendingErr = &SourceError{Source: src, StreamGen: generation, Err: rerr}
 			}
 		}
 
@@ -347,7 +434,7 @@ func (s *SwitchingAudioSource) readCrossfade(p []float32) (n int, err error) {
 			// (its remaining audio is already buffered) and promote the next
 			// one to the primary slot. The buffered tail fades out over it
 			// from the very next read.
-			s.reportDone()
+			s.reportDone(s.which, s.primaryEOFSource, s.primaryEOFGen)
 			outgoing := s.source[s.which]
 			delete(s.source, s.which)
 			s.which = !s.which
@@ -365,7 +452,14 @@ func (s *SwitchingAudioSource) readCrossfade(p []float32) (n int, err error) {
 		if s.bufLen == 0 {
 			// Tail fully drained and nobody to switch to: this is the end
 			// of playback, matching the original EOF timing.
-			s.reportDone()
+			eofSource := s.primaryEOFSource
+			eofGen := s.primaryEOFGen
+			if eofSource == nil {
+				eofSource = s.source[s.which]
+				eofGen = s.generation[s.which]
+			}
+			completion := s.reportDone(s.which, eofSource, eofGen)
+			s.lastReadInfo.Store(&readOrigin{source: eofSource, streamGen: eofGen, completionID: completion.ID})
 			s.cond.L.Unlock()
 			return 0, io.EOF
 		}
@@ -374,8 +468,16 @@ func (s *SwitchingAudioSource) readCrossfade(p []float32) (n int, err error) {
 		// still upgrade this to a crossfade on a following read.
 		n = s.popChunk(p, s.bufLen)
 		drained := s.bufLen == 0
+		var completion SourceCompletion
 		if drained {
-			s.reportDone()
+			eofSource := s.primaryEOFSource
+			eofGen := s.primaryEOFGen
+			if eofSource == nil {
+				eofSource = s.source[s.which]
+				eofGen = s.generation[s.which]
+			}
+			completion = s.reportDone(s.which, eofSource, eofGen)
+			s.lastReadInfo.Store(&readOrigin{source: completion.Source, streamGen: completion.StreamGen, completionID: completion.ID})
 		}
 		s.cond.L.Unlock()
 		if drained {
@@ -406,6 +508,8 @@ func (s *SwitchingAudioSource) readFadeLocked(p []float32) (n int, err error) {
 	src := s.source[s.which]
 	if src != nil {
 		which := s.which
+		generation := s.generation[which]
+		s.lastReadInfo.Store(&readOrigin{source: src, streamGen: generation})
 
 		s.cond.L.Unlock()
 		var rerr error
@@ -413,13 +517,13 @@ func (s *SwitchingAudioSource) readFadeLocked(p []float32) (n int, err error) {
 		s.cond.L.Lock()
 
 		nIn -= nIn % Channels
-		if s.source[which] != src || !s.fading {
+		if s.source[which] != src || s.generation[which] != generation || !s.fading {
 			// The fade was reset while reading (manual skip). Discard the
 			// data; the caller re-evaluates on the next read.
 			return 0, nil
 		}
 		if rerr != nil && !errors.Is(rerr, io.EOF) {
-			return 0, &SourceError{Source: src, Err: rerr}
+			return 0, &SourceError{Source: src, StreamGen: generation, Err: rerr}
 		}
 	}
 
@@ -471,6 +575,8 @@ func (s *SwitchingAudioSource) finishFade() {
 	s.bufStart = 0
 	s.bufLen = 0
 	s.primaryEOF = false
+	s.primaryEOFSource = nil
+	s.primaryEOFGen = 0
 }
 
 // resetCrossfade drops any lookahead and fade state, for when the current
@@ -518,17 +624,26 @@ func (s *SwitchingAudioSource) popChunk(p []float32, limit int) (n int) {
 	return n
 }
 
-func (s *SwitchingAudioSource) reportDone() {
-	if s.eofReported {
-		return
+func (s *SwitchingAudioSource) reportDone(slot bool, source librespot.AudioSource, generation uint64) SourceCompletion {
+	if source == nil {
+		return SourceCompletion{}
 	}
-
-	s.eofReported = true
-
+	if previous := s.completed[slot]; previous.Source == source && previous.StreamGen == generation && previous.ID != 0 {
+		return previous
+	}
+	s.nextDoneID++
+	completion := SourceCompletion{Source: source, StreamGen: generation, ID: s.nextDoneID}
+	s.completed[slot] = completion
+	s.pendingDone = append(s.pendingDone, completion)
+	select {
+	case s.completions <- struct{}{}:
+	default:
+	}
 	select {
 	case s.done <- struct{}{}:
 	default:
 	}
+	return completion
 }
 
 func (s *SwitchingAudioSource) SetPositionMs(pos int64) error {
@@ -549,10 +664,11 @@ func (s *SwitchingAudioSource) SetPositionMs(pos int64) error {
 	}
 
 	if s.crossfadeSamples > 0 {
-		// The crossfade path can discover EOF and report done well before the
-		// audio finishes; a seek revives the source, so re-arm the signal.
-		// The disabled path keeps the original behavior untouched.
-		s.eofReported = false
+		s.resetCompletionLocked(s.which)
+		select {
+		case <-s.done:
+		default:
+		}
 	}
 	return nil
 }

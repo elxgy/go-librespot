@@ -71,7 +71,7 @@ func newAudioToolboxOutput(opts *NewOutputOptions) (*toolboxOutput, error) {
 	ctx := C.allocateAudioContext()
 	if ctx == nil {
 		allocErr := errors.New("failed to allocate AudioContext")
-		out.err <- allocErr
+		out.err <- TagOutputError(out.reader, allocErr)
 		return nil, allocErr
 	}
 	id := toolboxOutputID.Add(1)
@@ -152,7 +152,7 @@ func (out *toolboxOutput) toolboxError(name string, err C.int) error {
 	result := fmt.Errorf("%s: %d", name, err)
 	// Do not block the audio callback or dispose its own queue from inside it.
 	select {
-	case out.err <- result:
+	case out.err <- TagOutputError(out.reader, result):
 	default:
 	}
 	return result
@@ -173,7 +173,7 @@ func (out *toolboxOutput) bufferSamples(buffer C.AudioQueueBufferRef) {
 		// the callback or disposing its own queue from inside it.
 		out.closing.Store(true)
 		select {
-		case out.err <- fmt.Errorf("error reading samples: %w", err):
+		case out.err <- TagOutputError(out.reader, fmt.Errorf("error reading samples: %w", err)):
 		default:
 		}
 		return

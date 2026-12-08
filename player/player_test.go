@@ -4,6 +4,7 @@ package player
 
 import (
 	"errors"
+	"io"
 	"slices"
 	"sync"
 	"testing"
@@ -320,6 +321,188 @@ func waitOutputClosed(t *testing.T, out *controllableOutput) {
 	}
 }
 
+func newControllablePlayer(t *testing.T, crossfadeSamples int) (*Player, func() []*controllableOutput) {
+	t.Helper()
+	var (
+		mu      sync.Mutex
+		outputs []*controllableOutput
+	)
+	p := &Player{
+		log:              &librespot.NullLogger{},
+		cmd:              make(chan playerCmd),
+		ev:               make(chan Event, 128),
+		done:             make(chan struct{}),
+		closing:          make(chan struct{}),
+		crossfadeSamples: crossfadeSamples,
+		newOutput: func(reader librespot.Float32Reader, _ float32) (output.Output, error) {
+			out := &controllableOutput{
+				closedCh: make(chan struct{}),
+				errCh:    make(chan error, 1),
+				reader:   reader,
+			}
+			mu.Lock()
+			outputs = append(outputs, out)
+			mu.Unlock()
+			return out, nil
+		},
+	}
+	go p.manageLoop()
+	t.Cleanup(p.Close)
+	return p, func() []*controllableOutput {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]*controllableOutput(nil), outputs...)
+	}
+}
+
+func waitForOutputCount(t *testing.T, snapshot func() []*controllableOutput, count int) []*controllableOutput {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		outputs := snapshot()
+		if len(outputs) >= count {
+			return outputs
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %d outputs", count)
+	return nil
+}
+
+func TestLateOutputEOFAndErrorDoNotRetireReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  func(librespot.AudioSource, uint64) error
+	}{
+		{
+			name: "eof",
+			err: func(source librespot.AudioSource, generation uint64) error {
+				return &SourceError{Source: source, StreamGen: generation, CompletionID: 91, Err: io.EOF}
+			},
+		},
+		{
+			name: "error",
+			err: func(source librespot.AudioSource, generation uint64) error {
+				return &SourceError{Source: source, StreamGen: generation, Err: errors.New("late decoder failure")}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, outputs := newControllablePlayer(t, 0)
+			oldSource := rampSource(2048, 0, 0)
+			if err := p.SetPrimaryStream(oldSource, false, false); err != nil {
+				t.Fatal(err)
+			}
+			oldGen := p.StreamGen()
+			<-p.Receive()
+			oldOutput := outputs()[0]
+
+			newSource := rampSource(4096, 10000, 0)
+			if err := p.SetPrimaryStream(newSource, false, false); err != nil {
+				t.Fatal(err)
+			}
+			newGen := p.StreamGen()
+			<-p.Receive()
+
+			oldOutput.errCh <- tc.err(oldSource, oldGen)
+			waitOutputClosed(t, oldOutput)
+			currentOutputs := waitForOutputCount(t, outputs, 2)
+			if currentOutputs[1].Closed() {
+				t.Fatal("replacement output was closed by the old notification")
+			}
+			currentOutputs[1].reader.(*SwitchingAudioSource).cond.L.Lock()
+			current := currentOutputs[1].reader.(*SwitchingAudioSource).source[currentOutputs[1].reader.(*SwitchingAudioSource).which]
+			currentOutputs[1].reader.(*SwitchingAudioSource).cond.L.Unlock()
+			if current != newSource {
+				t.Fatalf("replacement output reads %v, want %v", current, newSource)
+			}
+			if len(p.ev) != 0 {
+				t.Fatalf("stale notification emitted events: %v", p.ev)
+			}
+			if got := p.StreamGen(); got != newGen {
+				t.Fatalf("replacement generation changed to %d, want %d", got, newGen)
+			}
+		})
+	}
+}
+
+func TestImmediateStreamEOFCarriesItsGeneration(t *testing.T) {
+	p, outputs := newControllablePlayer(t, 0)
+	source := rampSource(0, 0, 0)
+	if err := p.SetPrimaryStream(source, false, false); err != nil {
+		t.Fatal(err)
+	}
+	generation := p.StreamGen()
+	if ev := <-p.Receive(); ev.Type != EventTypePlay || ev.StreamGen != generation {
+		t.Fatalf("unexpected start event: %+v", ev)
+	}
+	out := outputs()[0]
+	err := readUntilDone(t, out.reader)
+	if err != io.EOF {
+		t.Fatalf("EOF error = %v, want io.EOF", err)
+	}
+	readSource, readGeneration, completionID := out.reader.(*SwitchingAudioSource).ReadOrigin()
+	if readSource != source || readGeneration != generation || completionID == 0 {
+		t.Fatalf("EOF identity = (%v, %d, %d), want (%v, %d, nonzero)", readSource, readGeneration, completionID, source, generation)
+	}
+	out.errCh <- output.TagOutputError(out.reader, err)
+
+	deadline := time.After(time.Second)
+	for {
+		select {
+		case ev := <-p.Receive():
+			if ev.Type != EventTypeNotPlaying || ev.StreamGen != generation || ev.Source != source {
+				t.Fatalf("unexpected terminal event: %+v", ev)
+			}
+			return
+		case <-deadline:
+			t.Fatal("timed out waiting for generation-tagged EOF")
+		}
+	}
+}
+
+func TestCrossfadePromotionKeepsIncomingGeneration(t *testing.T) {
+	const fadeSamples = 400
+	p, outputs := newControllablePlayer(t, fadeSamples)
+	a := constSource(2000, 0.5, 0)
+	b := rampSource(1600, 100000, 0)
+	if err := p.SetPrimaryStream(a, false, false); err != nil {
+		t.Fatal(err)
+	}
+	firstGen := p.StreamGen()
+	<-p.Receive()
+	p.SetSecondaryStream(b)
+	out := outputs()[0]
+	readUntilFading(t, out.reader.(*SwitchingAudioSource), 128)
+	select {
+	case ev := <-p.Receive():
+		if ev.Type != EventTypeNotPlaying || ev.StreamGen != firstGen || ev.Source != a {
+			t.Fatalf("crossfade completion = %+v, want outgoing generation %d", ev, firstGen)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("crossfade promotion did not report the outgoing source")
+	}
+
+	if err := p.SetPrimaryStream(b, false, false); err != nil {
+		t.Fatal(err)
+	}
+	secondGen := p.StreamGen()
+	if secondGen != firstGen+1 {
+		t.Fatalf("incoming generation = %d, want %d", secondGen, firstGen+1)
+	}
+	if ev := <-p.Receive(); ev.Type != EventTypePlay || ev.StreamGen != secondGen {
+		t.Fatalf("incoming play event = %+v", ev)
+	}
+	reader := out.reader.(*SwitchingAudioSource)
+	reader.cond.L.Lock()
+	current := reader.source[reader.which]
+	currentGeneration := reader.generation[reader.which]
+	reader.cond.L.Unlock()
+	if current != b || currentGeneration != secondGen {
+		t.Fatalf("promoted source identity = (%v, %d), want (%v, %d)", current, currentGeneration, b, secondGen)
+	}
+}
+
 func TestStreamGenSeparatesStaleAndIncomingNotPlayingAndStop(t *testing.T) {
 	var (
 		outMu   sync.Mutex
@@ -408,7 +591,7 @@ func TestStreamGenSeparatesStaleAndIncomingNotPlayingAndStop(t *testing.T) {
 	gen3 := p.StreamGen()
 	err3 := errors.New("stale output failure")
 	out3 := latestOutput()
-	out3.errCh <- &SourceError{Source: s3, Err: err3}
+	out3.errCh <- &SourceError{Source: s3, StreamGen: gen3, Err: err3}
 	waitOutputClosed(t, out3)
 	_ = p.PositionMs()
 
@@ -419,7 +602,7 @@ func TestStreamGenSeparatesStaleAndIncomingNotPlayingAndStop(t *testing.T) {
 	gen4 := p.StreamGen()
 	err4 := errors.New("incoming output failure")
 	out4 := latestOutput()
-	out4.errCh <- &SourceError{Source: s4, Err: err4}
+	out4.errCh <- &SourceError{Source: s4, StreamGen: gen4, Err: err4}
 	waitOutputClosed(t, out4)
 	_ = p.PositionMs()
 
