@@ -16,7 +16,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -132,19 +131,14 @@ func newStreamTestPlayer(t *testing.T, cdnURL string) (*Player, *httptest.Server
 		t.Fatal(err)
 	}
 	country := "US"
-	return &Player{
+	instance := &Player{
 		log:           &librespot.NullLogger{},
 		sp:            sp,
 		events:        &streamTestEvents{},
 		cdnQuarantine: make(map[string]time.Time),
-		countryCode:   atomicString(&country),
-	}, spServer, trackID
-}
-
-func atomicString(value *string) atomic.Pointer[string] {
-	var result atomic.Pointer[string]
-	result.Store(value)
-	return result
+	}
+	instance.countryCode.Store(&country)
+	return instance, spServer, trackID
 }
 
 func streamTestOgg(t *testing.T) []byte {
