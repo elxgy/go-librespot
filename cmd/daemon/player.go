@@ -11,6 +11,8 @@ import (
 	"io"
 	"maps"
 	"math"
+	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,16 +24,30 @@ import (
 
 	librespot "github.com/elxgy/go-librespot"
 	"github.com/elxgy/go-librespot/ap"
+	"github.com/elxgy/go-librespot/audio"
 	"github.com/elxgy/go-librespot/dealer"
 	"github.com/elxgy/go-librespot/player"
 	connectpb "github.com/elxgy/go-librespot/proto/spotify/connectstate"
-	"github.com/elxgy/go-librespot/session"
+	"github.com/elxgy/go-librespot/spclient"
 	"github.com/elxgy/go-librespot/tracks"
 )
 
+type appSession interface {
+	ClientId() string
+	Username() string
+	StoredCredentials() []byte
+	Spclient() *spclient.Spclient
+	AudioKey() *audio.KeyProvider
+	Events() player.EventManager
+	Dealer() *dealer.Dealer
+	Accesspoint() *ap.Accesspoint
+	WebApi(context.Context, string, string, url.Values, http.Header, []byte) (*http.Response, error)
+	Close()
+}
+
 type AppPlayer struct {
 	app  *App
-	sess *session.Session
+	sess appSession
 
 	lifecycleMu sync.Mutex
 	running     bool
@@ -42,6 +58,7 @@ type AppPlayer struct {
 	logout      chan *AppPlayer
 
 	player            *player.Player
+	apReceive         func(...ap.PacketType) <-chan ap.Packet
 	initialVolumeOnce sync.Once
 	volumeUpdate      chan float32
 
@@ -634,15 +651,20 @@ func (p *AppPlayer) handleMprisEvent(ctx context.Context, req mpris.MediaPlayer2
 }
 
 func (p *AppPlayer) cleanup() {
-	p.primaryStream.CancelIO()
-	p.secondaryStream.CancelIO()
+	primaryStream, secondaryStream := p.primaryStream, p.secondaryStream
+	p.primaryStream = nil
+	p.secondaryStream = nil
+	if primaryStream != nil {
+		primaryStream.CancelIO()
+	}
+	if secondaryStream != nil {
+		secondaryStream.CancelIO()
+	}
 	if p.player != nil {
 		p.player.Close()
 	}
-	closeStream(p.primaryStream)
-	p.primaryStream = nil
-	closeStream(p.secondaryStream)
-	p.secondaryStream = nil
+	closeStream(primaryStream)
+	closeStream(secondaryStream)
 	p.releaseWG.Wait()
 	if p.sess != nil {
 		p.sess.Close()
@@ -701,7 +723,12 @@ func (p *AppPlayer) Run(parent context.Context, apiRecv <-chan ApiRequest, mpris
 		return
 	}
 
-	apRecv := p.sess.Accesspoint().Receive(ap.PacketTypeProductInfo, ap.PacketTypeCountryCode)
+	var apRecv <-chan ap.Packet
+	if p.apReceive != nil {
+		apRecv = p.apReceive(ap.PacketTypeProductInfo, ap.PacketTypeCountryCode)
+	} else {
+		apRecv = p.sess.Accesspoint().Receive(ap.PacketTypeProductInfo, ap.PacketTypeCountryCode)
+	}
 	msgRecv := p.sess.Dealer().ReceiveMessage("hm://pusher/v1/connections/", "hm://connect-state/v1/")
 	reqRecv := p.sess.Dealer().ReceiveRequest("hm://connect-state/v1/player/command")
 	playerRecv := p.player.Receive()
