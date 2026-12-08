@@ -33,6 +33,7 @@ type Stream struct {
 	Media  *librespot.Media
 	File   *metadatapb.AudioFile
 
+	cancelIO  func()
 	closers   []io.Closer
 	closeOnce sync.Once
 	closeErr  error
@@ -70,6 +71,12 @@ func (s *Stream) Is(id librespot.SpotifyId) bool {
 		return bytes.Equal(id.Id(), s.Media.Episode().Gid)
 	} else {
 		return false
+	}
+}
+
+func (s *Stream) CancelIO() {
+	if s != nil && s.cancelIO != nil {
+		s.cancelIO()
 	}
 }
 

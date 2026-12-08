@@ -372,7 +372,6 @@ func newTestAppPlayer(t *testing.T, log *eventLog) (*AppPlayer, *atomic.Pointer[
 			cfg:    &Config{Bitrate: 160},
 			server: noopApiServer{},
 		},
-		stop:          make(chan struct{}, 1),
 		player:        p,
 		prodInfo:      &ap.ProductInfo{},
 		prefetchTimer: timer,
@@ -570,4 +569,33 @@ func TestDaemonSwitchFailureStopsOutputBeforeClosingBothStreams(t *testing.T) {
 	apPlayer.Close()
 	streamA.assertClosedOnce(t)
 	streamB.assertClosedOnce(t)
+}
+
+func TestConcurrentCloseReleasesStreamsOnce(t *testing.T) {
+	log := &eventLog{}
+	appPlayer, out := newTestAppPlayer(t, log)
+	stream := newNestedStream(t, 0x07, "concurrent", log)
+	appPlayer.primaryStream = stream.stream
+	if err := appPlayer.player.SetPrimaryStream(stream.stream.Source, false, false); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-out.Load().decodedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("output did not start")
+	}
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(1)
+		go func() { defer wg.Done(); appPlayer.Close() }()
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("concurrent close did not finish")
+	}
+	stream.waitClosed(t)
+	stream.assertClosedOnce(t)
 }
