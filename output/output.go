@@ -39,8 +39,16 @@ type StreamIdentity interface {
 	StreamIdentity() (librespot.AudioSource, uint64)
 }
 
-type readOrigin interface {
-	ReadOrigin() (librespot.AudioSource, uint64, uint64)
+type ReadResult struct {
+	N            int
+	Err          error
+	Source       librespot.AudioSource
+	StreamGen    uint64
+	CompletionID uint64
+}
+
+type ReadResultReader interface {
+	ReadWithOrigin([]float32) ReadResult
 }
 
 type OutputError struct {
@@ -56,7 +64,15 @@ func (e *OutputError) StreamIdentity() (librespot.AudioSource, uint64) {
 	return e.Source, e.StreamGen
 }
 
-func TagOutputError(reader librespot.Float32Reader, err error) error {
+func ReadSamples(reader librespot.Float32Reader, samples []float32) ReadResult {
+	if readerWithOrigin, ok := reader.(ReadResultReader); ok {
+		return readerWithOrigin.ReadWithOrigin(samples)
+	}
+	n, err := reader.Read(samples)
+	return ReadResult{N: n, Err: err}
+}
+
+func TagOutputError(result ReadResult, err error) error {
 	if err == nil {
 		return nil
 	}
@@ -64,15 +80,15 @@ func TagOutputError(reader librespot.Float32Reader, err error) error {
 	if errors.As(err, &tagged) {
 		return err
 	}
-	origin, ok := reader.(readOrigin)
-	if !ok {
+	if result.Source == nil || result.StreamGen == 0 {
 		return err
 	}
-	source, generation, completionID := origin.ReadOrigin()
-	if source == nil || generation == 0 {
-		return err
+	return &OutputError{
+		Source:       result.Source,
+		StreamGen:    result.StreamGen,
+		CompletionID: result.CompletionID,
+		Err:          err,
 	}
-	return &OutputError{Source: source, StreamGen: generation, CompletionID: completionID, Err: err}
 }
 
 type NewOutputOptions struct {

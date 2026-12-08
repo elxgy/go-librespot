@@ -4,9 +4,101 @@ package output
 
 import (
 	"encoding/binary"
+	"io"
 	"math"
+	"os"
+	"sync"
 	"testing"
+	"time"
 )
+
+type gatedPipeReader struct {
+	mu            sync.Mutex
+	calls         int
+	firstStarted  chan struct{}
+	firstRelease  chan struct{}
+	secondStart   chan struct{}
+	secondRelease chan struct{}
+}
+
+func (r *gatedPipeReader) Read([]float32) (int, error) {
+	r.mu.Lock()
+	r.calls++
+	call := r.calls
+	r.mu.Unlock()
+	switch call {
+	case 1:
+		close(r.firstStarted)
+		<-r.firstRelease
+		return 0, io.EOF
+	case 2:
+		close(r.secondStart)
+		<-r.secondRelease
+		return 0, nil
+	default:
+		return 0, nil
+	}
+}
+
+func TestPipeLateEOFDoesNotPauseResumedPlayback(t *testing.T) {
+	file, err := os.OpenFile("/dev/null", os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := &gatedPipeReader{
+		firstStarted:  make(chan struct{}),
+		firstRelease:  make(chan struct{}),
+		secondStart:   make(chan struct{}),
+		secondRelease: make(chan struct{}),
+	}
+	out := &pipeOutput{
+		reader:    reader,
+		file:      file,
+		volume:    1,
+		err:       make(chan error, 1),
+		transform: func(in []float32, _ []byte) int { return len(in) * 4 },
+	}
+	out.cond = sync.NewCond(&out.lock)
+	done := make(chan struct{})
+	go func() {
+		out.outputLoop()
+		close(done)
+	}()
+
+	select {
+	case <-reader.firstStarted:
+	case <-time.After(time.Second):
+		t.Fatal("first pipe read did not start")
+	}
+	if err := out.Pause(); err != nil {
+		t.Fatal(err)
+	}
+	if err := out.Resume(); err != nil {
+		t.Fatal(err)
+	}
+	close(reader.firstRelease)
+
+	select {
+	case <-reader.secondStart:
+	case <-time.After(time.Second):
+		t.Fatal("late EOF paused playback after Resume")
+	}
+	out.lock.Lock()
+	paused := out.paused
+	out.lock.Unlock()
+	if paused {
+		t.Fatal("pipe output is paused after the stale EOF")
+	}
+	if err := out.Close(); err != nil {
+		t.Fatal(err)
+	}
+	close(reader.secondRelease)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("pipe output loop did not stop")
+	}
+}
 
 func s16(t *testing.T, in []float32) []int16 {
 	t.Helper()

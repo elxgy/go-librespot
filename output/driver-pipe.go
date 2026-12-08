@@ -25,6 +25,7 @@ type pipeOutput struct {
 	volume float32
 	paused bool
 	closed bool
+	epoch  uint64
 
 	volumeUpdate chan float32
 	err          chan error
@@ -122,16 +123,22 @@ func (out *pipeOutput) outputLoop() {
 			out.lock.Unlock()
 			break
 		}
+		readEpoch := out.epoch
 		out.lock.Unlock()
 
 		// Read without holding the lock: a stalled CDN read would otherwise
 		// block pause/close for the whole decode+network duration.
-		n, err := out.reader.Read(floats)
+		readResult := ReadSamples(out.reader, floats)
+		n, err := readResult.N, readResult.Err
 
 		out.lock.Lock()
 		if out.closed {
 			out.lock.Unlock()
 			break
+		}
+		if readEpoch != out.epoch {
+			out.lock.Unlock()
+			continue
 		}
 
 		// Apply volume.
@@ -149,8 +156,9 @@ func (out *pipeOutput) outputLoop() {
 			nn := out.transform(floats[:n], bytes)
 			_, err := out.file.Write(bytes[:nn])
 			if err != nil {
-				out.err <- TagOutputError(out.reader, err)
+				out.err <- TagOutputError(readResult, err)
 				out.closed = true
+				out.epoch++
 				out.lock.Unlock()
 				break
 			}
@@ -161,8 +169,9 @@ func (out *pipeOutput) outputLoop() {
 			out.paused = true
 		} else if err != nil {
 			// Got some other error. Close the output and report the error.
-			out.err <- TagOutputError(out.reader, err)
+			out.err <- TagOutputError(readResult, err)
 			out.closed = true
+			out.epoch++
 			out.lock.Unlock()
 			break
 		}
@@ -182,6 +191,7 @@ func (out *pipeOutput) Pause() error {
 	}
 
 	out.paused = true
+	out.epoch++
 	out.cond.Signal()
 	return nil
 }
@@ -195,11 +205,15 @@ func (out *pipeOutput) Resume() error {
 	}
 
 	out.paused = false
+	out.epoch++
 	out.cond.Signal()
 	return nil
 }
 
 func (out *pipeOutput) Drop() error {
+	out.lock.Lock()
+	out.epoch++
+	out.lock.Unlock()
 	return nil
 }
 
@@ -237,13 +251,16 @@ func (out *pipeOutput) Close() error {
 	out.lock.Lock()
 	defer out.lock.Unlock()
 
-	if out.closed {
+	if out.closed && out.file == nil {
 		return nil
 	}
 
-	_ = out.file.Close()
-
 	out.closed = true
+	out.epoch++
+	if out.file != nil {
+		_ = out.file.Close()
+		out.file = nil
+	}
 	out.cond.Signal()
 
 	return nil

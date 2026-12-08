@@ -437,15 +437,14 @@ func TestImmediateStreamEOFCarriesItsGeneration(t *testing.T) {
 		t.Fatalf("unexpected start event: %+v", ev)
 	}
 	out := outputs()[0]
-	err := readUntilDone(t, out.reader)
-	if err != io.EOF {
-		t.Fatalf("EOF error = %v, want io.EOF", err)
+	readResult := output.ReadSamples(out.reader, make([]float32, 64))
+	if readResult.Err != io.EOF {
+		t.Fatalf("EOF error = %v, want io.EOF", readResult.Err)
 	}
-	readSource, readGeneration, completionID := out.reader.(*SwitchingAudioSource).ReadOrigin()
-	if readSource != source || readGeneration != generation || completionID == 0 {
-		t.Fatalf("EOF identity = (%v, %d, %d), want (%v, %d, nonzero)", readSource, readGeneration, completionID, source, generation)
+	if readResult.Source != source || readResult.StreamGen != generation || readResult.CompletionID == 0 {
+		t.Fatalf("EOF identity = (%v, %d, %d), want (%v, %d, nonzero)", readResult.Source, readResult.StreamGen, readResult.CompletionID, source, generation)
 	}
-	out.errCh <- output.TagOutputError(out.reader, err)
+	out.errCh <- output.TagOutputError(readResult, readResult.Err)
 
 	deadline := time.After(time.Second)
 	for {
@@ -458,6 +457,66 @@ func TestImmediateStreamEOFCarriesItsGeneration(t *testing.T) {
 		case <-deadline:
 			t.Fatal("timed out waiting for generation-tagged EOF")
 		}
+	}
+}
+
+func TestPromotedIncomingEOFIsEmittedOnceAcrossAcknowledgement(t *testing.T) {
+	const fadeSamples = 400
+	p, outputs := newControllablePlayer(t, fadeSamples)
+	outgoing := constSource(2000, 0.5, 0)
+	incoming := rampSource(0, 0, 0)
+	if err := p.SetPrimaryStream(outgoing, false, false); err != nil {
+		t.Fatal(err)
+	}
+	firstGeneration := p.StreamGen()
+	<-p.Receive()
+	p.SetSecondaryStream(incoming)
+	reader := outputs()[0].reader.(*SwitchingAudioSource)
+	readUntilFading(t, reader, 128)
+	select {
+	case ev := <-p.Receive():
+		if ev.Type != EventTypeNotPlaying || ev.StreamGen != firstGeneration {
+			t.Fatalf("outgoing completion = %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("outgoing completion was not reported")
+	}
+
+	var incomingEOF output.ReadResult
+	for i := 0; i < 1000; i++ {
+		incomingEOF = output.ReadSamples(reader, make([]float32, 128))
+		if incomingEOF.Err != nil {
+			break
+		}
+	}
+	if incomingEOF.Err != io.EOF || incomingEOF.Source != incoming || incomingEOF.StreamGen != firstGeneration+1 || incomingEOF.CompletionID == 0 {
+		t.Fatalf("incoming EOF before acknowledgement = %+v", incomingEOF)
+	}
+
+	if err := p.SetPrimaryStream(incoming, false, false); err != nil {
+		t.Fatal(err)
+	}
+	incomingGeneration := p.StreamGen()
+	if ev := <-p.Receive(); ev.Type != EventTypePlay || ev.StreamGen != incomingGeneration {
+		t.Fatalf("promotion acknowledgement = %+v", ev)
+	}
+	resumedEOF := output.ReadSamples(reader, make([]float32, 128))
+	if resumedEOF.Err != io.EOF || resumedEOF.CompletionID != incomingEOF.CompletionID {
+		t.Fatalf("resumed EOF = %+v, want same completion %d", resumedEOF, incomingEOF.CompletionID)
+	}
+
+	select {
+	case ev := <-p.Receive():
+		if ev.Type != EventTypeNotPlaying || ev.Source != incoming || ev.StreamGen != incomingGeneration {
+			t.Fatalf("incoming completion = %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("incoming completion was not reported")
+	}
+	select {
+	case ev := <-p.Receive():
+		t.Fatalf("duplicate completion emitted: %+v", ev)
+	case <-time.After(25 * time.Millisecond):
 	}
 }
 
