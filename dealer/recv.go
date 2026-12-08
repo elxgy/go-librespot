@@ -36,6 +36,7 @@ type requestState struct {
 	claimed  bool
 	finished bool
 	resp     chan bool
+	life     *dealerConnection
 }
 
 type Request struct {
@@ -49,6 +50,13 @@ type Request struct {
 func (req Request) Claim() bool {
 	if req.state == nil {
 		return false
+	}
+	if req.state.life != nil {
+		req.state.life.mu.Lock()
+		defer req.state.life.mu.Unlock()
+		if !req.state.life.valid || req.state.life.ctx.Err() != nil {
+			return false
+		}
 	}
 	req.state.mu.Lock()
 	defer req.state.mu.Unlock()
@@ -249,7 +257,7 @@ func (d *Dealer) ReceiveMessage(uriPrefixes ...string) <-chan Message {
 	return c
 }
 
-func (d *Dealer) handleRequest(rawMsg *RawMessage) {
+func (d *Dealer) handleRequestForConnection(rawMsg *RawMessage, life *dealerConnection) {
 	deadline := time.Now().Add(dealerReplyTimeout)
 	//goland:noinspection GoImportUsedAsName
 	log := d.log.WithField("uri", rawMsg.MessageIdent)
@@ -275,13 +283,11 @@ func (d *Dealer) handleRequest(rawMsg *RawMessage) {
 		return
 	}
 
-	state := &requestState{deadline: deadline, resp: make(chan bool, 1)}
+	state := &requestState{deadline: deadline, resp: make(chan bool, 1), life: life}
 	select {
 	case d.requestSlots <- struct{}{}:
 	default:
-		if err := d.sendReply(rawMsg.Key, false); err != nil {
-			log.WithError(err).Warn("failed sending overload reply")
-		}
+		d.queueReply(life, rawMsg.Key, false)
 		return
 	}
 	d.requestWG.Add(1)
@@ -298,34 +304,26 @@ func (d *Dealer) handleRequest(rawMsg *RawMessage) {
 			state.mu.Lock()
 			state.finished = true
 			state.mu.Unlock()
-			if err := d.sendReply(rawMsg.Key, false); err != nil {
-				log.WithError(err).Warn("failed sending timeout reply")
-			}
+			d.queueReply(life, rawMsg.Key, false)
 			return
-		case <-d.done:
+		case <-life.ctx.Done():
 			return
 		}
 		select {
 		case success := <-state.resp:
-			if err := d.sendReply(rawMsg.Key, success); err != nil {
-				log.WithError(err).Warn("failed sending dealer reply")
-			}
+			d.queueReply(life, rawMsg.Key, success)
 		case <-timer.C:
 			state.mu.Lock()
 			if state.finished {
 				state.mu.Unlock()
 				success := <-state.resp
-				if err := d.sendReply(rawMsg.Key, success); err != nil {
-					log.WithError(err).Warn("failed sending dealer reply")
-				}
+				d.queueReply(life, rawMsg.Key, success)
 				return
 			}
 			state.finished = true
 			state.mu.Unlock()
-			if err := d.sendReply(rawMsg.Key, false); err != nil {
-				log.WithError(err).Warn("failed sending timeout reply")
-			}
-		case <-d.done:
+			d.queueReply(life, rawMsg.Key, false)
+		case <-life.ctx.Done():
 		}
 	}()
 

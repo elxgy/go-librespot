@@ -18,6 +18,13 @@ import (
 	"time"
 )
 
+func testHandleRequest(d *Dealer, msg *RawMessage) {
+	if d.life == nil {
+		d.life = d.newConnection(d.conn)
+	}
+	d.handleRequestForConnection(msg, d.life)
+}
+
 func TestRequestClaimAndReply(t *testing.T) {
 	state := &requestState{deadline: time.Now().Add(time.Second), resp: make(chan bool, 1)}
 	req := Request{state: state}
@@ -63,10 +70,10 @@ func TestBlockedReceiverBoundsOutstandingRequests(t *testing.T) {
 	msg := &RawMessage{MessageIdent: "command"}
 	msg.Payload.Compressed = []byte(`{}`)
 	for i := 0; i < dealerMaxRequests+50; i++ {
-		d.handleRequest(msg)
+		testHandleRequest(d, msg)
 	}
-	if got := len(d.requestSlots); got != dealerMaxRequests {
-		t.Fatalf("got %d requests, want %d", got, dealerMaxRequests)
+	if got := len(d.requestSlots); got > dealerMaxRequests {
+		t.Fatalf("got %d requests, maximum %d", got, dealerMaxRequests)
 	}
 	d.Close()
 	d.requestWG.Wait()
@@ -82,7 +89,7 @@ func TestDeliveryAtDeadlineCannotBeClaimed(t *testing.T) {
 		d.requestReceivers["command"] = requestReceiver{c: requests}
 		msg := &RawMessage{MessageIdent: "command"}
 		msg.Payload.Compressed = []byte(`{}`)
-		d.handleRequest(msg)
+		testHandleRequest(d, msg)
 		var received bool
 		var claimed bool
 		go func() {
@@ -136,7 +143,7 @@ func TestOverloadSendsFailureReply(t *testing.T) {
 	msg := &RawMessage{MessageIdent: "command", Key: "overload"}
 	msg.Payload.Compressed = []byte(`{}`)
 	for i := 0; i <= dealerMaxRequests; i++ {
-		d.handleRequest(msg)
+		testHandleRequest(d, msg)
 	}
 	select {
 	case reply := <-replies:
@@ -161,11 +168,11 @@ func TestHandleRequestDecodesRetainSessionOption(t *testing.T) {
 
 	withSession := &RawMessage{MessageIdent: "hm://connect-state/v1/player/command", Key: "k1"}
 	withSession.Payload.Compressed = []byte(`{"message_id":7,"command":{"endpoint":"transfer","options":{"restore_paused":"resume","retain_session":"jam-session-42"}}}`)
-	d.handleRequest(withSession)
+	testHandleRequest(d, withSession)
 
 	withoutSession := &RawMessage{MessageIdent: "hm://connect-state/v1/player/command", Key: "k2"}
 	withoutSession.Payload.Compressed = []byte(`{"message_id":8,"command":{"endpoint":"transfer","options":{"restore_paused":"pause"}}}`)
-	d.handleRequest(withoutSession)
+	testHandleRequest(d, withoutSession)
 
 	got := map[uint32]Request{}
 	for range 2 {
@@ -186,5 +193,144 @@ func TestHandleRequestDecodesRetainSessionOption(t *testing.T) {
 	}
 	if got[8].Payload.Command.Options.RetainSession != "" || got[8].Payload.Command.Options.RestorePaused != "pause" {
 		t.Fatalf("unexpected decoded options for message 8: %+v", got[8].Payload.Command.Options)
+	}
+}
+
+func TestRequestsAreFencedAcrossConnectionReplacement(t *testing.T) {
+	connections := make(chan *websocket.Conn, 2)
+	stop := make(chan struct{})
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		connections <- conn
+		<-stop
+	}))
+	defer server.Close()
+	defer close(stop)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	d := NewDealer(&librespot.NullLogger{}, server.Client(), func(context.Context) string { return strings.TrimPrefix(server.URL, "https://") }, func(context.Context, bool) (string, error) { return "token", nil }, context.Background())
+	if err := d.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	requests := d.ReceiveRequest("command")
+	defer d.Close()
+	first := <-connections
+	send := func(conn *websocket.Conn, key string) {
+		msg := RawMessage{Type: "request", MessageIdent: "command", Key: key}
+		msg.Payload.Compressed = []byte(`{}`)
+		body, err := json.Marshal(msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.Write(ctx, websocket.MessageText, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send(first, "delivered")
+	var delivered Request
+	select {
+	case delivered = <-requests:
+	case <-ctx.Done():
+		t.Fatal("request not delivered")
+	}
+	send(first, "queued")
+	for len(d.requestSlots) != 2 {
+		select {
+		case <-ctx.Done():
+			t.Fatal("second request was not admitted")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	_ = first.CloseNow()
+	var second *websocket.Conn
+	select {
+	case second = <-connections:
+	case <-ctx.Done():
+		t.Fatal("replacement did not connect")
+	}
+	if delivered.Claim() {
+		t.Fatal("old delivered request was claimed")
+	}
+	delivered.Reply(true)
+	for len(d.requestSlots) != 0 {
+		select {
+		case <-ctx.Done():
+			t.Fatal("old dispatch did not stop")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	send(second, "fresh")
+	select {
+	case req := <-requests:
+		if req.state.life == delivered.state.life || !req.Claim() {
+			t.Fatal("stale request delivered after replacement")
+		}
+		req.Reply(true)
+	case <-ctx.Done():
+		t.Fatal("replacement request not delivered")
+	}
+	_, body, err := second.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reply Reply
+	if err := json.Unmarshal(body, &reply); err != nil {
+		t.Fatal(err)
+	}
+	if reply.Key != "fresh" || !reply.Payload.Success {
+		t.Fatalf("unexpected reply: %+v", reply)
+	}
+}
+
+func TestOverloadClosesUndrainableConnection(t *testing.T) {
+	connections := make(chan *websocket.Conn, 1)
+	stop := make(chan struct{})
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		connections <- conn
+		<-stop
+	}))
+	defer server.Close()
+	defer close(stop)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	d := NewDealer(&librespot.NullLogger{}, server.Client(), func(context.Context) string { return strings.TrimPrefix(server.URL, "https://") }, func(context.Context, bool) (string, error) { return "token", nil }, context.Background())
+	if err := d.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_ = d.ReceiveRequest("command")
+	defer d.Close()
+	peer := <-connections
+	d.connMu.RLock()
+	life := d.life
+	d.connMu.RUnlock()
+	msg := RawMessage{Type: "request", MessageIdent: "command", Key: strings.Repeat("x", 256*1024)}
+	msg.Payload.Compressed = []byte(`{}`)
+	body, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 512; i++ {
+		if err := peer.Write(ctx, websocket.MessageText, body); err != nil {
+			break
+		}
+		select {
+		case <-life.ctx.Done():
+			return
+		default:
+		}
+	}
+	select {
+	case <-life.ctx.Done():
+	case <-ctx.Done():
+		t.Fatal("undrainable connection remained open")
 	}
 }

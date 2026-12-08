@@ -42,6 +42,7 @@ type Dealer struct {
 	accessToken librespot.GetLogin5TokenFunc
 
 	conn *websocket.Conn
+	life *dealerConnection
 
 	done         chan struct{}
 	closeOnce    sync.Once
@@ -59,6 +60,73 @@ type Dealer struct {
 	requestReceiversLock sync.RWMutex
 	requestSlots         chan struct{}
 	requestWG            sync.WaitGroup
+}
+
+type dealerReply struct {
+	key     string
+	success bool
+}
+
+type dealerConnection struct {
+	mu      sync.Mutex
+	valid   bool
+	ctx     context.Context
+	cancel  context.CancelFunc
+	conn    *websocket.Conn
+	replies chan dealerReply
+}
+
+func (d *Dealer) newConnection(conn *websocket.Conn) *dealerConnection {
+	ctx, cancel := context.WithCancel(d.ctx)
+	life := &dealerConnection{valid: true, ctx: ctx, cancel: cancel, conn: conn, replies: make(chan dealerReply, dealerMaxRequests)}
+	if conn != nil {
+		go d.replyLoop(life)
+	}
+	return life
+}
+
+func (life *dealerConnection) invalidate() {
+	life.mu.Lock()
+	if life.valid {
+		life.valid = false
+		life.cancel()
+	}
+	life.mu.Unlock()
+}
+
+func (d *Dealer) queueReply(life *dealerConnection, key string, success bool) {
+	select {
+	case <-life.ctx.Done():
+	case life.replies <- dealerReply{key: key, success: success}:
+	default:
+		life.invalidate()
+		if life.conn != nil {
+			_ = life.conn.CloseNow()
+		}
+	}
+}
+
+func (d *Dealer) replyLoop(life *dealerConnection) {
+	for {
+		select {
+		case <-life.ctx.Done():
+			return
+		case reply := <-life.replies:
+			body, err := json.Marshal(Reply{Type: "reply", Key: reply.key, Payload: struct {
+				Success bool `json:"success"`
+			}{Success: reply.success}})
+			if err == nil {
+				ctx, cancel := context.WithTimeout(life.ctx, timeout)
+				err = life.conn.Write(ctx, websocket.MessageText, body)
+				cancel()
+			}
+			if err != nil {
+				life.invalidate()
+				_ = life.conn.CloseNow()
+				return
+			}
+		}
+	}
 }
 
 func NewDealer(log librespot.Logger, client *http.Client, dealerAddr librespot.GetAddressFunc, accessToken librespot.GetLogin5TokenFunc, baseCtx context.Context) *Dealer {
@@ -124,6 +192,7 @@ func (d *Dealer) connect(ctx context.Context) error {
 
 		// we assign to d.conn after because if Dial fails we'll have a nil d.conn which we don't want
 		d.conn = conn
+		d.life = d.newConnection(conn)
 		d.log.Debug(fmt.Sprintf("connected to %s", addr))
 	}
 
@@ -196,6 +265,14 @@ loop:
 }
 
 func (d *Dealer) recvLoop() {
+	d.connMu.RLock()
+	life := d.life
+	d.connMu.RUnlock()
+	if life == nil {
+		d.log.Error("dealer receiver started without a connection")
+		d.Close()
+		return
+	}
 loop:
 	for {
 		select {
@@ -203,7 +280,7 @@ loop:
 			break loop
 		default:
 			// no need to hold the connMu since reconnection happens in this routine
-			msgType, messageBytes, err := d.readConn(d.ctx)
+			msgType, messageBytes, err := life.conn.Read(life.ctx)
 
 			// don't log closed error if we're shutting down
 			if err != nil {
@@ -234,7 +311,7 @@ loop:
 				d.handleMessage(&message)
 				break
 			case "request":
-				d.handleRequest(&message)
+				d.handleRequestForConnection(&message, life)
 				break
 			case "ping":
 				// we never receive ping messages
@@ -252,8 +329,9 @@ loop:
 		}
 	}
 
-	// always close as we might end up here because of application errors
-	d.closeConn(websocket.StatusInternalError)
+	// always invalidate before attempting a replacement
+	life.invalidate()
+	d.closeConnRef(life.conn, websocket.StatusInternalError)
 
 	// if we shouldn't stop, try to reconnect
 	select {
@@ -288,25 +366,6 @@ loop:
 	d.messageReceiversLock.RUnlock()
 
 	d.log.Debugf("dealer recv loop stopped")
-}
-
-func (d *Dealer) sendReply(key string, success bool) error {
-	reply := Reply{Type: "reply", Key: key}
-	reply.Payload.Success = success
-
-	replyBytes, err := json.Marshal(reply)
-	if err != nil {
-		return fmt.Errorf("failed marshalling reply: %w", err)
-	}
-
-	ctx, cancel := context.WithTimeout(d.ctx, timeout)
-	_, err = d.writeConn(ctx, websocket.MessageText, replyBytes)
-	cancel()
-	if err != nil {
-		return fmt.Errorf("failed sending dealer reply: %w", err)
-	}
-
-	return nil
 }
 
 func (d *Dealer) reconnect() error {
