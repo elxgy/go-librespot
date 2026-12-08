@@ -190,7 +190,6 @@ func (s *SwitchingAudioSource) readDirect(p []float32) (n int, err error) {
 
 		s.cond.L.Lock()
 		if s.source[which] == source {
-			s.cond.L.Unlock()
 			break
 		}
 		// The source was replaced or closed while reading.
@@ -208,8 +207,7 @@ func (s *SwitchingAudioSource) readDirect(p []float32) (n int, err error) {
 		// of failing the output over the previous track's stream.
 	}
 
-	// The source is unchanged: the switch below mutates shared state.
-	s.cond.L.Lock()
+	// Keep source validation and EOF slot mutation under the same lock.
 	defer s.cond.L.Unlock()
 
 	if errors.Is(err, io.EOF) {
