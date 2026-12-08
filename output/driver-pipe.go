@@ -149,7 +149,7 @@ func (out *pipeOutput) outputLoop() {
 			nn := out.transform(floats[:n], bytes)
 			_, err := out.file.Write(bytes[:nn])
 			if err != nil {
-				out.err <- err
+				out.err <- TagOutputError(out.reader, err)
 				out.closed = true
 				out.lock.Unlock()
 				break
@@ -161,7 +161,7 @@ func (out *pipeOutput) outputLoop() {
 			out.paused = true
 		} else if err != nil {
 			// Got some other error. Close the output and report the error.
-			out.err <- err
+			out.err <- TagOutputError(out.reader, err)
 			out.closed = true
 			out.lock.Unlock()
 			break

@@ -430,7 +430,7 @@ func (out *alsaOutput) outputLoop(pcmHandle *C.snd_pcm_t, gen uint64) {
 				shorts := floatLeToS16Le(floats)
 				data = unsafe.Pointer(&shorts[0])
 			default:
-				out.err <- fmt.Errorf("unsupported PCM format: %s", pcmFormatName(out.pcmFormat))
+				out.err <- TagOutputError(out.reader, fmt.Errorf("unsupported PCM format: %s", pcmFormatName(out.pcmFormat)))
 				out.closed = true
 				out.lock.Unlock()
 				return
@@ -442,7 +442,7 @@ func (out *alsaOutput) outputLoop(pcmHandle *C.snd_pcm_t, gen uint64) {
 				if errCode < 0 {
 					// Failed to recover from this error. Close the output and
 					// report the error.
-					out.err <- out.alsaError("snd_pcm_recover", C.int(errCode))
+					out.err <- TagOutputError(out.reader, out.alsaError("snd_pcm_recover", C.int(errCode)))
 					out.closed = true
 					out.lock.Unlock()
 					return
@@ -470,21 +470,19 @@ func (out *alsaOutput) outputLoop(pcmHandle *C.snd_pcm_t, gen uint64) {
 				return
 			}
 			if errCode < 0 {
-				out.err <- out.alsaError("snd_pcm_close", errCode)
+				out.err <- TagOutputError(out.reader, out.alsaError("snd_pcm_close", errCode))
 				out.closed = true
 				out.lock.Unlock()
 				return
 			}
-			// Mark the output dead and report a nil error so manageLoop
-			// retires it and creates a fresh one on the next Set: reusing
-			// this output would reopen the device with no writer loop.
+			// The output is dead after draining, so manageLoop must retire it.
 			out.closed = true
-			out.err <- nil
+			out.err <- TagOutputError(out.reader, err)
 			out.lock.Unlock()
 			return
 		} else if err != nil {
 			// Got some other error. Close the output and report the error.
-			out.err <- err
+			out.err <- TagOutputError(out.reader, err)
 			out.closed = true
 			out.lock.Unlock()
 			return

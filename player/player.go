@@ -270,6 +270,74 @@ func (p *Player) manageLoop() {
 
 	// init main source
 	source := NewSwitchingAudioSource(p.crossfadeSamples)
+	pendingDone := make(map[uint64][]SourceCompletion)
+	pendingErrors := make(map[uint64]Event)
+	seenCompletions := make(map[uint64]struct{})
+
+	emitCompletion := func(completion SourceCompletion) {
+		if completion.ID == 0 {
+			return
+		}
+		current := p.streamGen.Load()
+		if completion.StreamGen > current {
+			pendingDone[completion.StreamGen] = append(pendingDone[completion.StreamGen], completion)
+			return
+		}
+		if completion.StreamGen < current {
+			return
+		}
+		if _, exists := seenCompletions[completion.ID]; exists {
+			return
+		}
+		seenCompletions[completion.ID] = struct{}{}
+		p.emit(Event{Type: EventTypeNotPlaying, StreamGen: completion.StreamGen, Source: completion.Source})
+	}
+
+	flushPending := func(generation uint64) {
+		for gen, completions := range pendingDone {
+			if gen <= generation {
+				delete(pendingDone, gen)
+				if gen == generation {
+					for _, completion := range completions {
+						emitCompletion(completion)
+					}
+				}
+			}
+		}
+		if event, ok := pendingErrors[generation]; ok {
+			delete(pendingErrors, generation)
+			p.emit(event)
+		}
+		for gen := range pendingErrors {
+			if gen < generation {
+				delete(pendingErrors, gen)
+			}
+		}
+	}
+
+	retireOutput := func() {
+		if out != nil {
+			_ = out.Close()
+			out = nil
+			outErr = make(<-chan error)
+		}
+	}
+
+	restartOutput := func() error {
+		if out != nil {
+			return nil
+		}
+		var err error
+		out, err = p.newOutput(source, volume)
+		if err != nil {
+			return err
+		}
+		outErr = out.Error()
+		if paused {
+			return out.Pause()
+		}
+		return out.Resume()
+	}
 
 loop:
 	for {
@@ -284,13 +352,25 @@ loop:
 					break
 				}
 
-				// create a new output device if needed; a device that finished
-				// on EOF is dead and must not be reused
+				// A closed output cannot be reused; replace it after the source
+				// switch so the new device cannot consume the displaced source.
 				if out != nil && out.Closed() {
-					_ = out.Close()
-					out = nil
-					outErr = make(<-chan error)
+					retireOutput()
 				}
+
+				// Flush the previous source BEFORE switching, otherwise the
+				// new track's opening is buffered then dropped, clipping it
+				// on pulseaudio (#292). Drop no longer restarts the stream.
+				if data.drop && out != nil {
+					_ = out.Drop()
+				}
+
+				// Count before installing the source so events and StreamGen()
+				// reflect the new generation as soon as the output can read it.
+				generation := p.streamGen.Add(1)
+
+				// set source
+				source.setPrimary(data.source, generation)
 				if out == nil {
 					var err error
 					out, err = p.newOutput(source, volume)
@@ -298,24 +378,9 @@ loop:
 						cmd.resp <- err
 						break
 					}
-
 					outErr = out.Error()
 					p.log.Debugf("created new output device")
 				}
-
-				// Flush the previous source BEFORE switching, otherwise the
-				// new track's opening is buffered then dropped, clipping it
-				// on pulseaudio (#292). Drop no longer restarts the stream.
-				if data.drop {
-					_ = out.Drop()
-				}
-
-				// Count before installing the source so events and StreamGen()
-				// reflect the new generation as soon as the output can read it.
-				p.streamGen.Add(1)
-
-				// set source
-				source.SetPrimary(data.source)
 				if data.paused {
 					if err := out.Pause(); err != nil {
 						cmd.resp <- err
@@ -337,6 +402,7 @@ loop:
 				} else {
 					p.emit(Event{Type: EventTypePlay, StreamGen: p.streamGen.Load()})
 				}
+				flushPending(generation)
 			case playerCmdPlay:
 				if out != nil {
 					if err := out.Resume(); err != nil {
@@ -415,34 +481,66 @@ loop:
 			if err != nil {
 				p.log.WithError(err).Errorf("output device failed")
 			}
-
-			// the current output device has exited, clean it up
-			_ = out.Close()
-			out = nil
-			outErr = make(<-chan error)
-
-			if err != nil {
-				p.log.Tracef("cleared closed output device")
-
-				// Carry the failing source when the read path tagged
-				// it, so the embedder can ignore stops that predate
-				// the currently loaded track. Untagged (nil) stops
-				// keep the previous behavior.
-				// FIXME: this is called even if not needed, like when autoplay starts
-				var failedSource librespot.AudioSource
-				var sourceErr *SourceError
-				if errors.As(err, &sourceErr) {
-					failedSource = sourceErr.Source
+			if err == nil {
+				// Legacy outputs use nil for drained EOF. The source completion
+				// carries the identity; replace the dead device and let that event
+				// drive the next-track transition.
+				retireOutput()
+				if restartErr := restartOutput(); restartErr != nil {
+					p.emit(Event{Type: EventTypeStop, StreamGen: p.streamGen.Load(), Err: restartErr})
 				}
-				p.emit(Event{Type: EventTypeStop, StreamGen: p.streamGen.Load(), Source: failedSource, Err: err})
-			} else {
-				// nil error means the output finished after a natural EOF: same
-				// flow as the source-done signal so the next track loads.
-				p.emit(Event{Type: EventTypeNotPlaying, StreamGen: p.streamGen.Load()})
+				continue
 			}
-		case <-source.Done():
-			p.emit(Event{Type: EventTypeNotPlaying, StreamGen: p.streamGen.Load()})
+
+			var identity output.StreamIdentity
+			if !errors.As(err, &identity) {
+				// An untagged output failure belongs to the current device state.
+				// Keep its legacy stop behavior, but retire the device first.
+				retireOutput()
+				p.emit(Event{Type: EventTypeStop, StreamGen: p.streamGen.Load(), Err: err})
+				continue
+			}
+			failedSource, generation := identity.StreamIdentity()
+			currentGeneration := p.streamGen.Load()
+			var sourceErr *SourceError
+			var completionID uint64
+			if errors.As(err, &sourceErr) {
+				completionID = sourceErr.CompletionID
+			}
+			var outputErr *output.OutputError
+			if errors.As(err, &outputErr) && outputErr.CompletionID != 0 {
+				completionID = outputErr.CompletionID
+			}
+			if generation != currentGeneration {
+				if generation > currentGeneration {
+					if completionID != 0 && errors.Is(err, io.EOF) {
+						emitCompletion(SourceCompletion{Source: failedSource, StreamGen: generation, ID: completionID})
+					} else {
+						pendingErrors[generation] = Event{Type: EventTypeStop, StreamGen: generation, Source: failedSource, Err: err}
+					}
+				}
+				retireOutput()
+				if generation < currentGeneration {
+					if restartErr := restartOutput(); restartErr != nil {
+						p.emit(Event{Type: EventTypeStop, StreamGen: currentGeneration, Err: restartErr})
+					}
+				}
+				continue
+			}
+
+			retireOutput()
+			if completionID != 0 && errors.Is(err, io.EOF) {
+				emitCompletion(SourceCompletion{Source: failedSource, StreamGen: generation, ID: completionID})
+				continue
+			}
+			event := Event{Type: EventTypeStop, StreamGen: generation, Source: failedSource, Err: err}
+			p.emit(event)
+		case <-source.Completions():
+			for _, completion := range source.TakeCompletions() {
+				emitCompletion(completion)
+			}
 		}
+
 	}
 
 	// Stop the output device first so the output goroutine stops reading

@@ -123,7 +123,7 @@ func (out *pulseAudioOutput) float32Reader(buf []float32) (int, error) {
 		// Encountered another error. This will result in a stopped player, so
 		// send the error back to the player using a non-blocking send.
 		select {
-		case out.err <- err:
+		case out.err <- TagOutputError(out.reader, err):
 		default:
 		}
 		return n, err
