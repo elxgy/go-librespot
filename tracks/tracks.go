@@ -76,8 +76,8 @@ func (tl *List) NextPageFetch() (PageFetch, error) {
 	return PageFetch{owner: tl, epoch: tl.tracks.epoch, request: req}, nil
 }
 
-func (f PageFetch) Index() int  { return f.request.Index }
-func (f PageFetch) URL() string { return f.request.URL }
+func (f PageFetch) Index() int  { return f.request.Index() }
+func (f PageFetch) URL() string { return f.request.URL() }
 
 // FetchPage performs I/O without mutating the owning list or resolver.
 func (f PageFetch) FetchPage(ctx context.Context) (PageResult, error) {
@@ -93,8 +93,11 @@ func (tl *List) ApplyPage(result PageResult) error {
 	if result.fetch.owner != tl || result.fetch.epoch != tl.tracks.epoch {
 		return fmt.Errorf("stale context page result")
 	}
-	next, err := tl.NextPageFetch()
-	if err != nil || next.request.Index != result.fetch.request.Index || next.request.URL != result.fetch.request.URL {
+	idx := 0
+	if n := len(tl.tracks.list); n > 0 {
+		idx = tl.tracks.list[n-1].pageIdx + 1
+	}
+	if idx != result.fetch.request.Index() || !tl.ctx.MatchesPageFetch(result.fetch.request) {
 		return fmt.Errorf("stale context page result")
 	}
 	items, err := tl.ctx.ApplyPage(result.result)
@@ -102,10 +105,10 @@ func (tl *List) ApplyPage(result PageResult) error {
 		return err
 	}
 	if len(items) == 0 {
-		return fmt.Errorf("loaded an empty page for %d", next.request.Index)
+		return fmt.Errorf("loaded an empty page for %d", idx)
 	}
 	for i, item := range items {
-		tl.tracks.list = append(tl.tracks.list, pagedListItem[*connectpb.ContextTrack]{item: item, pageIdx: next.request.Index, itemIdx: i})
+		tl.tracks.list = append(tl.tracks.list, pagedListItem[*connectpb.ContextTrack]{item: item, pageIdx: idx, itemIdx: i})
 	}
 	tl.extendPlaybackOrder()
 	tl.detachedIncomplete = true
