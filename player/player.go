@@ -932,6 +932,7 @@ func (p *Player) NewStream(ctx context.Context, client *http.Client, spotId libr
 			})
 		}
 
+		httpStream.BindLoadContext(ctx)
 		rawStream = httpStream
 		p.events.PostStreamInitHttpChunkReader(playbackId, httpStream)
 	}
@@ -1003,6 +1004,14 @@ func (p *Player) NewStream(ctx context.Context, client *http.Client, spotId libr
 		log.Debugf("start position %dms is past the end (%dms), starting from the beginning", mediaPosition, media.Duration())
 	}
 
+	if httpStream, ok := rawStream.(*audio.HttpChunkedReader); ok {
+		if err := httpStream.CompleteLoad(); err != nil {
+			if closer, ok := stream.(io.Closer); ok {
+				_ = closer.Close()
+			}
+			return nil, fmt.Errorf("failed completing stream load: %w", err)
+		}
+	}
 	succeeded = true
 	streamHandedOff = true
 	return WrapStream(playbackId, requestedId, stream, media, file, decryptedStream), nil
