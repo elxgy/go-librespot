@@ -1217,3 +1217,24 @@ func TestCrossfadeAckContinuesWithoutRestart(t *testing.T) {
 		}
 	}
 }
+
+type endlessAllocationSource struct{}
+
+func (*endlessAllocationSource) Read(p []float32) (int, error) { return len(p), nil }
+func (*endlessAllocationSource) Close() error                  { return nil }
+func (*endlessAllocationSource) SetPositionMs(int64) error     { return nil }
+func (*endlessAllocationSource) PositionMs() int64             { return 0 }
+
+func TestSuccessfulReadsDoNotAllocate(t *testing.T) {
+	for _, fade := range []int{0, 800} {
+		s := NewSwitchingAudioSource(fade)
+		s.SetPrimary(&endlessAllocationSource{})
+		buf := make([]float32, 128)
+		for i := 0; i < 10; i++ {
+			s.Read(buf)
+		}
+		if got := testing.AllocsPerRun(1000, func() { s.Read(buf) }); got != 0 {
+			t.Errorf("fade=%d allocations/read=%v", fade, got)
+		}
+	}
+}

@@ -487,12 +487,14 @@ func (s *SwitchingAudioSource) readCrossfade(p []float32) output.ReadResult {
 
 func (s *SwitchingAudioSource) readResultLocked(n int, err error) output.ReadResult {
 	result := output.ReadResult{N: n, Err: err}
-	var sourceErr *SourceError
-	if errors.As(err, &sourceErr) {
-		result.Source = sourceErr.Source
-		result.StreamGen = sourceErr.StreamGen
-		result.CompletionID = sourceErr.CompletionID
-		return result
+	if err != nil {
+		var sourceErr *SourceError
+		if errors.As(err, &sourceErr) {
+			result.Source = sourceErr.Source
+			result.StreamGen = sourceErr.StreamGen
+			result.CompletionID = sourceErr.CompletionID
+			return result
+		}
 	}
 	if s.primaryEOF && !s.fading && s.primaryEOFSource != nil {
 		result.Source = s.primaryEOFSource

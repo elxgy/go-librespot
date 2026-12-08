@@ -87,10 +87,11 @@ func newAlsaOutput(opts *NewOutputOptions) (*alsaOutput, error) {
 	}
 
 	if err := out.setupMixer(); err != nil {
-		if uintptr(unsafe.Pointer(out.mixerHandle)) != 0 {
+		if out.mixerHandle != nil {
 			C.snd_mixer_close(out.mixerHandle)
 		}
-
+		out.mixerHandle = nil
+		out.mixerElemHandle = nil
 		out.mixerEnabled = false
 		out.log.WithError(err).Warnf("failed setting up output device mixer")
 	}
@@ -505,11 +506,12 @@ func (out *alsaOutput) Pause() error {
 		return nil
 	}
 
-	if err := C.snd_pcm_close(out.pcmHandle); err < 0 {
-		return out.alsaError("snd_pcm_close", err)
-	}
+	err := C.snd_pcm_close(out.pcmHandle)
 	out.pcmHandle = nil
 	out.gen++
+	if err < 0 {
+		return out.alsaError("snd_pcm_close", err)
+	}
 
 	return nil
 }
@@ -613,22 +615,22 @@ func (out *alsaOutput) Close() error {
 	var closeErr error
 
 	if out.pcmHandle != nil {
-		if err := C.snd_pcm_close(out.pcmHandle); err < 0 {
+		err := C.snd_pcm_close(out.pcmHandle)
+		out.pcmHandle = nil
+		if err < 0 {
 			closeErr = out.alsaError("snd_pcm_close", err)
-		} else {
-			out.pcmHandle = nil
 		}
 	}
 
 	if out.mixerHandle != nil {
-		if err := C.snd_mixer_close(out.mixerHandle); err < 0 {
+		err := C.snd_mixer_close(out.mixerHandle)
+		out.mixerHandle = nil
+		out.mixerElemHandle = nil
+		out.mixerEnabled = false
+		if err < 0 {
 			if closeErr == nil {
 				closeErr = out.alsaError("snd_mixer_close", err)
 			}
-		} else {
-			out.mixerHandle = nil
-			out.mixerElemHandle = nil
-			out.mixerEnabled = false
 		}
 	}
 
