@@ -257,6 +257,41 @@ func TestPutConnectStateRawAndDelegation(t *testing.T) {
 		}
 	})
 
+	t.Run("stalled 429 body does not delay cooldown", func(t *testing.T) {
+		bodyRelease := make(chan struct{})
+		started := make(chan struct{})
+		defer close(bodyRelease)
+		c, _ := newTestSpclient(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Retry-After", "17")
+			w.WriteHeader(http.StatusTooManyRequests)
+			w.(http.Flusher).Flush()
+			close(started)
+			<-bodyRelease
+		})
+		type result struct {
+			err error
+		}
+		resultCh := make(chan result, 1)
+		go func() {
+			_, err := c.PutConnectStateRaw(context.Background(), "conn", reqProto.PutStateReason, wantReqBytes)
+			resultCh <- result{err: err}
+		}()
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("server did not flush the 429 headers")
+		}
+		select {
+		case got := <-resultCh:
+			var rateErr *RateLimitedError
+			if !errors.As(got.err, &rateErr) || rateErr.RetryAfter != 17*time.Second {
+				t.Fatalf("got %v, want 17s RateLimitedError", got.err)
+			}
+		case <-time.After(250 * time.Millisecond):
+			t.Fatal("429 cooldown waited for the stalled response body")
+		}
+	})
+
 	t.Run("legacy 200 ignores malformed response", func(t *testing.T) {
 		c, _ := newTestSpclient(t, func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = w.Write([]byte{0xff})

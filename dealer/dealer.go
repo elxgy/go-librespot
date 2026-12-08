@@ -440,22 +440,3 @@ func (d *Dealer) writeConn(ctx context.Context, typ websocket.MessageType, paylo
 
 	return conn, err
 }
-
-func (d *Dealer) readConn(ctx context.Context) (websocket.MessageType, []byte, error) {
-	d.connMu.RLock()
-	select {
-	case <-d.done:
-		d.connMu.RUnlock()
-		return 0, nil, ErrDealerClosed
-	default:
-	}
-
-	conn := d.conn
-	d.connMu.RUnlock()
-
-	if conn == nil {
-		return 0, nil, fmt.Errorf("dealer connection not established")
-	}
-
-	return conn.Read(ctx)
-}
