@@ -4,6 +4,7 @@ package vorbis
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net/http"
@@ -70,6 +71,25 @@ func TestDecoderPropagatesTruncatedLaterRange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	lastPage := bytes.LastIndex(data, []byte("OggS"))
+	if lastPage < 0 {
+		t.Fatal("missing final Ogg page")
+	}
+	page := data[lastPage:]
+	page[5] &^= 4
+	clear(page[22:26])
+	var crc uint32
+	for _, b := range page {
+		crc ^= uint32(b) << 24
+		for range 8 {
+			if crc&0x80000000 != 0 {
+				crc = crc<<1 ^ 0x04c11db7
+			} else {
+				crc <<= 1
+			}
+		}
+	}
+	binary.LittleEndian.PutUint32(page[22:26], crc)
 	first := make([]byte, audio.DefaultChunkSize)
 	copy(first, data)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -94,10 +114,14 @@ func TestDecoderPropagatesTruncatedLaterRange(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer decoder.Close()
-	if _, err := input.Seek(audio.DefaultChunkSize, io.SeekStart); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := decoder.readChunk(); !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("readChunk error = %v, want upstream truncation", err)
+	buf := make([]float32, 1024)
+	for {
+		_, err := decoder.Read(buf)
+		if err != nil {
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("decoder error = %v, want upstream truncation", err)
+			}
+			break
+		}
 	}
 }
