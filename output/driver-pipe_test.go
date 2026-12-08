@@ -233,3 +233,75 @@ func TestPipeTransformUnknownFormat(t *testing.T) {
 		t.Fatal("expected an error for an unsupported format")
 	}
 }
+
+type pcmGate struct {
+	started, release, next chan struct{}
+	once                   sync.Once
+}
+
+func (g *pcmGate) Read(p []float32) (int, error) {
+	first := false
+	g.once.Do(func() { first = true; close(g.started) })
+	if first {
+		<-g.release
+		p[0] = 0.5
+		return 1, nil
+	}
+	close(g.next)
+	<-g.release
+	return 0, io.EOF
+}
+
+func TestPipeInFlightPCMRespectsDiscardBoundary(t *testing.T) {
+	for _, action := range []string{"resume", "drop", "close"} {
+		t.Run(action, func(t *testing.T) {
+			path := t.TempDir() + "/samples"
+			f, err := os.Create(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reader := &pcmGate{started: make(chan struct{}), release: make(chan struct{}), next: make(chan struct{})}
+			transform, _ := newPipeTransform("f32le")
+			out := &pipeOutput{reader: reader, file: f, volume: 1, err: make(chan error, 1), transform: transform}
+			out.cond = sync.NewCond(&out.lock)
+			done := make(chan struct{})
+			go func() { out.outputLoop(); close(done) }()
+			<-reader.started
+			switch action {
+			case "resume":
+				err = out.Resume()
+			case "drop":
+				err = out.Drop()
+			case "close":
+				err = out.Close()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			close(reader.release)
+			if action != "close" {
+				select {
+				case <-reader.next:
+				case <-time.After(time.Second):
+					t.Fatal("next read stalled")
+				}
+				out.Close()
+			}
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("output did not stop")
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if action == "resume" && (len(data) != 4 || math.Float32frombits(binary.LittleEndian.Uint32(data)) != 0.5) {
+				t.Fatalf("resumed PCM = %v", data)
+			}
+			if action != "resume" && len(data) != 0 {
+				t.Fatalf("discarded PCM written: %v", data)
+			}
+		})
+	}
+}
