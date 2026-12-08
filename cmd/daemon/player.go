@@ -38,6 +38,7 @@ type AppPlayer struct {
 	closing     bool
 	runCancel   context.CancelFunc
 	done        chan struct{}
+	releaseWG   sync.WaitGroup
 	logout      chan *AppPlayer
 
 	player            *player.Player
@@ -642,6 +643,7 @@ func (p *AppPlayer) cleanup() {
 	p.primaryStream = nil
 	closeStream(p.secondaryStream)
 	p.secondaryStream = nil
+	p.releaseWG.Wait()
 	if p.sess != nil {
 		p.sess.Close()
 	}

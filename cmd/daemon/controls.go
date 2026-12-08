@@ -59,7 +59,7 @@ func (p *AppPlayer) prefetchNext(ctx context.Context) {
 	}
 
 	p.player.SetSecondaryStream(p.secondaryStream.Source)
-	go closeStream(oldSecondary)
+	p.releaseStream(oldSecondary)
 
 	p.app.log.WithField("uri", nextId.Uri()).
 		Infof("prefetched %s %s (duration: %dms)", nextId.Type(),
@@ -302,8 +302,17 @@ func (p *AppPlayer) loadContext(ctx context.Context, spotCtx *connectpb.Context,
 
 func closeStream(s *player.Stream) {
 	if s != nil {
+		s.CancelIO()
 		_ = s.Close()
 	}
+}
+
+func (p *AppPlayer) releaseStream(s *player.Stream) {
+	if s == nil {
+		return
+	}
+	p.releaseWG.Add(1)
+	go func() { defer p.releaseWG.Done(); closeStream(s) }()
 }
 
 func (p *AppPlayer) loadCurrentTrack(ctx context.Context, paused, drop bool) error {
@@ -311,7 +320,7 @@ func (p *AppPlayer) loadCurrentTrack(ctx context.Context, paused, drop bool) err
 	committed := false
 	defer func() {
 		if committed {
-			go closeStream(oldStream)
+			p.releaseStream(oldStream)
 		} else if p.primaryStream == nil {
 			p.primaryStream = oldStream
 		}
@@ -357,7 +366,7 @@ func (p *AppPlayer) loadCurrentTrack(ctx context.Context, paused, drop bool) err
 		prefetched = true
 	} else {
 		p.player.SetSecondaryStream(nil)
-		go closeStream(p.secondaryStream)
+		p.releaseStream(p.secondaryStream)
 		p.secondaryStream = nil
 		prefetched = false
 
@@ -374,7 +383,7 @@ func (p *AppPlayer) loadCurrentTrack(ctx context.Context, paused, drop bool) err
 		failed := p.primaryStream
 		p.primaryStream = nil
 		committed = true
-		go closeStream(failed)
+		p.releaseStream(failed)
 		return fmt.Errorf("failed setting stream for %s: %w", spotId, err)
 	}
 	committed = true
