@@ -303,7 +303,7 @@ func (s *SwitchingAudioSource) readCrossfade(p []float32) (n int, err error) {
 				// Deliver buffered audio first; the error surfaces once the
 				// ring drains, mirroring how the original path returned data
 				// alongside errors.
-				s.pendingErr = rerr
+				s.pendingErr = &SourceError{Source: src, Err: rerr}
 			}
 		}
 
@@ -419,10 +419,6 @@ func (s *SwitchingAudioSource) readFadeLocked(p []float32) (n int, err error) {
 			return 0, nil
 		}
 		if rerr != nil && !errors.Is(rerr, io.EOF) {
-			// src is verified current above: same stale-vs-live tag
-			// as the direct path. Errors stashed in pendingErr stay
-			// untagged (their currency is unknown at delivery time)
-			// and are handled exactly as before.
 			return 0, &SourceError{Source: src, Err: rerr}
 		}
 	}

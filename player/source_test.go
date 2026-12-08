@@ -1002,6 +1002,26 @@ func TestReadDirectWrapsCurrentSourceError(t *testing.T) {
 	}
 }
 
+func TestCrossfadeBufferedErrorRetainsSource(t *testing.T) {
+	sentinel := errors.New("buffered failure")
+	src := &fakeSource{samples: make([]float32, 200), failAt: 100, failErr: sentinel}
+	s := NewSwitchingAudioSource(80)
+	s.SetPrimary(src)
+	buf := make([]float32, 20)
+	for i := 0; i < 100; i++ {
+		_, err := s.Read(buf)
+		if err == nil {
+			continue
+		}
+		var tagged *SourceError
+		if !errors.As(err, &tagged) || tagged.Source != src || !errors.Is(err, sentinel) {
+			t.Fatalf("buffered error lost its source: %v", err)
+		}
+		return
+	}
+	t.Fatal("buffered failure did not arrive")
+}
+
 // TestReadDirectTerminalErrorUnwrapped pins the other half of the contract:
 // the terminal error after a stop/close names no live source, so it must
 // stay unwrapped (nil tag) and keep the previous handling.
