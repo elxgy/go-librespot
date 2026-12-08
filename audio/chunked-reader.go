@@ -80,6 +80,10 @@ type HttpChunkedReader struct {
 	ctx        context.Context
 	cancel     context.CancelFunc
 
+	loadMu   sync.Mutex
+	loadCtx  context.Context
+	stopLoad func() bool
+
 	completeMu      sync.Mutex
 	completedChunks int
 	onComplete      func(io.ReaderAt, int64)
@@ -166,8 +170,43 @@ func NewHttpChunkedReaderContext(constructionCtx context.Context, log librespot.
 	return r, nil
 }
 
+// BindLoadContext keeps decoder setup and initial seek within the caller's deadline.
+func (r *HttpChunkedReader) BindLoadContext(ctx context.Context) {
+	r.loadMu.Lock()
+	defer r.loadMu.Unlock()
+	r.loadCtx = ctx
+	r.stopLoad = context.AfterFunc(ctx, func() {
+		r.loadMu.Lock()
+		defer r.loadMu.Unlock()
+		if r.loadCtx != nil {
+			r.cancel()
+		}
+	})
+}
+
+// CompleteLoad transfers the reader to its independent stream lifetime.
+func (r *HttpChunkedReader) CompleteLoad() error {
+	r.loadMu.Lock()
+	defer r.loadMu.Unlock()
+	if r.loadCtx == nil {
+		return nil
+	}
+	if err := r.loadCtx.Err(); err != nil {
+		return err
+	}
+	r.stopLoad()
+	r.loadCtx = nil
+	r.stopLoad = nil
+	return nil
+}
+
 func (r *HttpChunkedReader) closeErr(err error) error {
 	if err != nil && r.isClosed() {
+		r.loadMu.Lock()
+		defer r.loadMu.Unlock()
+		if r.loadCtx != nil && r.loadCtx.Err() != nil {
+			return r.loadCtx.Err()
+		}
 		return net.ErrClosed
 	}
 
@@ -349,7 +388,7 @@ func (r *HttpChunkedReader) Read(p []byte) (n int, err error) {
 
 func (r *HttpChunkedReader) ReadAt(p []byte, pos int64) (n int, _ error) {
 	if r.isClosed() {
-		return 0, net.ErrClosed
+		return 0, r.closeErr(net.ErrClosed)
 	}
 
 	chunkIdx, off := int(pos/DefaultChunkSize), int(pos%DefaultChunkSize)
@@ -562,6 +601,13 @@ func (r *HttpChunkedReader) TotalTime() time.Duration {
 }
 
 func (r *HttpChunkedReader) Close() error {
+	r.loadMu.Lock()
+	if r.stopLoad != nil {
+		r.stopLoad()
+		r.stopLoad = nil
+		r.loadCtx = nil
+	}
+	r.loadMu.Unlock()
 	r.prefetchMu.Lock()
 	r.cancel()
 	r.prefetchMu.Unlock()
