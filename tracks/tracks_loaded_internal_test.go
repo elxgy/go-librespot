@@ -104,3 +104,62 @@ func TestUpcomingTracksLoadedWithQueue(t *testing.T) {
 	assert.Equal(t, "spotify:track:5555555555555555555555", got[0].Uri)
 	assert.Equal(t, uris[1], got[1].Uri)
 }
+
+func TestQueuedPlaybackBeforeContextStart(t *testing.T) {
+	ctx := context.Background()
+	uris := []string{"spotify:track:1111111111111111111111", "spotify:track:2222222222222222222222", "spotify:track:3333333333333333333333"}
+	queued := "spotify:track:5555555555555555555555"
+	newList := func(t *testing.T) *List {
+		tl, _ := newTestLoadedList(t, uris)
+		if !tl.GoBeforeStart(ctx) {
+			t.Fatal("could not position before context")
+		}
+		tl.AddToQueue(&connectpb.ContextTrack{Uri: queued})
+		tl.SetPlayingQueue(true)
+		return tl
+	}
+	toURIs := func(items []*connectpb.ProvidedTrack) []string {
+		out := make([]string, 0, len(items))
+		for _, item := range items {
+			out = append(out, item.Uri)
+		}
+		return out
+	}
+	t.Run("upcoming and next", func(t *testing.T) {
+		tl := newList(t)
+		assert.Equal(t, queued, tl.CurrentTrack().Uri)
+		assert.Equal(t, uris, toURIs(tl.UpcomingTracksLoaded(10)))
+		assert.Equal(t, uris, toURIs(tl.NextTracksLoaded(nil)))
+		assert.Equal(t, uris, toURIs(tl.UpcomingTracks(ctx, 10)))
+		assert.Equal(t, uris, toURIs(tl.NextTracks(ctx, nil)))
+		assert.Equal(t, uris[0], tl.PeekNextLoaded().Uri)
+		assert.Equal(t, uris[0], tl.PeekNext(ctx).Uri)
+		assert.Empty(t, tl.PrevTracks())
+		assert.True(t, tl.GoNext(ctx))
+		assert.Equal(t, uris[0], tl.CurrentTrack().Uri)
+		assert.False(t, tl.playingQueue)
+	})
+	t.Run("previous", func(t *testing.T) {
+		tl := newList(t)
+		assert.False(t, tl.GoPrev())
+		assert.False(t, tl.playingQueue)
+	})
+	t.Run("before start without queue", func(t *testing.T) {
+		tl, _ := newTestLoadedList(t, uris)
+		assert.True(t, tl.GoBeforeStart(ctx))
+		assert.Empty(t, tl.UpcomingTracksLoaded(10))
+	})
+	t.Run("shuffle", func(t *testing.T) {
+		tl := newList(t)
+		assert.NoError(t, tl.ToggleShuffle(ctx, true))
+		assert.Equal(t, -1, tl.ShuffleStartPos())
+		assert.ElementsMatch(t, uris, toURIs(tl.UpcomingTracksLoaded(10)))
+	})
+	t.Run("edit", func(t *testing.T) {
+		tl := newList(t)
+		assert.True(t, tl.ReorderUpNext(0, 2))
+		assert.Equal(t, []string{uris[1], uris[2], uris[0]}, toURIs(tl.UpcomingTracksLoaded(10)))
+		assert.True(t, tl.RemoveUpNext(1))
+		assert.Equal(t, []string{uris[1], uris[0]}, toURIs(tl.UpcomingTracksLoaded(10)))
+	})
+}
