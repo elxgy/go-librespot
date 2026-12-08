@@ -667,9 +667,12 @@ func (tl *List) GoNext(ctx context.Context) bool {
 
 func (tl *List) GoPrev() bool {
 	if tl.playingQueue {
+		if tl.playbackPos < 0 {
+			return false
+		}
 		tl.playingQueue = false
 		// Don't change playbackPos — it was never advanced during queue playback
-		return tl.playbackPos >= 0
+		return true
 	}
 
 	if tl.playbackPos > 0 {

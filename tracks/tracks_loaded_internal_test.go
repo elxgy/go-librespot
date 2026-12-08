@@ -142,7 +142,11 @@ func TestQueuedPlaybackBeforeContextStart(t *testing.T) {
 	t.Run("previous", func(t *testing.T) {
 		tl := newList(t)
 		assert.False(t, tl.GoPrev())
-		assert.False(t, tl.playingQueue)
+		assert.True(t, tl.playingQueue)
+		if assert.NotNil(t, tl.CurrentTrack()) {
+			assert.Equal(t, queued, tl.CurrentTrack().Uri)
+		}
+		assert.Equal(t, uris, toURIs(tl.UpcomingTracksLoaded(10)))
 	})
 	t.Run("before start without queue", func(t *testing.T) {
 		tl, _ := newTestLoadedList(t, uris)
