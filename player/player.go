@@ -272,7 +272,7 @@ func (p *Player) manageLoop() {
 	source := NewSwitchingAudioSource(p.crossfadeSamples)
 	pendingDone := make(map[uint64][]SourceCompletion)
 	pendingErrors := make(map[uint64]Event)
-	seenCompletions := make(map[uint64]struct{})
+	seenCompletions := make(map[uint64]uint64)
 
 	emitCompletion := func(completion SourceCompletion) {
 		if completion.ID == 0 {
@@ -286,14 +286,19 @@ func (p *Player) manageLoop() {
 		if completion.StreamGen < current {
 			return
 		}
-		if _, exists := seenCompletions[completion.ID]; exists {
+		if seenCompletions[completion.StreamGen] == completion.ID {
 			return
 		}
-		seenCompletions[completion.ID] = struct{}{}
+		seenCompletions[completion.StreamGen] = completion.ID
 		p.emit(Event{Type: EventTypeNotPlaying, StreamGen: completion.StreamGen, Source: completion.Source})
 	}
 
 	flushPending := func(generation uint64) {
+		for seenGeneration := range seenCompletions {
+			if seenGeneration < generation {
+				delete(seenCompletions, seenGeneration)
+			}
+		}
 		for gen, completions := range pendingDone {
 			if gen <= generation {
 				delete(pendingDone, gen)
