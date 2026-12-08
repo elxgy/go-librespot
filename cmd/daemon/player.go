@@ -129,7 +129,7 @@ func (p *AppPlayer) handleDealerMessage(ctx context.Context, msg dealer.Message)
 		// this should happen only with zeroconf enabled
 		p.app.log.WithField("username", librespot.ObfuscateUsername(p.sess.Username())).
 			Debugf("requested logout out")
-		p.logout <- p
+		p.requestLogout(ctx)
 	} else if strings.HasPrefix(msg.Uri, "hm://connect-state/v1/cluster") {
 		var clusterUpdate connectpb.ClusterUpdate
 		if err := proto.Unmarshal(msg.Payload, &clusterUpdate); err != nil {
@@ -369,6 +369,15 @@ func (p *AppPlayer) handlePlayerCommand(ctx context.Context, req dealer.RequestP
 		return nil
 	default:
 		return fmt.Errorf("unsupported player command: %s", req.Command.Endpoint)
+	}
+}
+
+func (p *AppPlayer) requestLogout(ctx context.Context) bool {
+	select {
+	case p.logout <- p:
+		return true
+	case <-ctx.Done():
+		return false
 	}
 }
 
