@@ -33,8 +33,12 @@ type AppPlayer struct {
 	app  *App
 	sess *session.Session
 
-	stop   chan struct{}
-	logout chan *AppPlayer
+	lifecycleMu sync.Mutex
+	running     bool
+	closing     bool
+	runCancel   context.CancelFunc
+	done        chan struct{}
+	logout      chan *AppPlayer
 
 	player            *player.Player
 	initialVolumeOnce sync.Once
@@ -628,9 +632,12 @@ func (p *AppPlayer) handleMprisEvent(ctx context.Context, req mpris.MediaPlayer2
 	return nil
 }
 
-func (p *AppPlayer) Close() {
-	p.stop <- struct{}{}
-	p.player.Close()
+func (p *AppPlayer) cleanup() {
+	p.primaryStream.CancelIO()
+	p.secondaryStream.CancelIO()
+	if p.player != nil {
+		p.player.Close()
+	}
 	closeStream(p.primaryStream)
 	p.primaryStream = nil
 	closeStream(p.secondaryStream)
@@ -640,11 +647,55 @@ func (p *AppPlayer) Close() {
 	}
 }
 
-func (p *AppPlayer) Run(ctx context.Context, apiRecv <-chan ApiRequest, mprisRecv <-chan mpris.MediaPlayer2PlayerCommand) {
+func (p *AppPlayer) Close() {
+	p.lifecycleMu.Lock()
+	if p.done == nil {
+		p.done = make(chan struct{})
+	}
+	done := p.done
+	if p.closing {
+		p.lifecycleMu.Unlock()
+		<-done
+		return
+	}
+	p.closing = true
+	if p.running {
+		p.runCancel()
+		p.lifecycleMu.Unlock()
+		<-done
+		return
+	}
+	p.lifecycleMu.Unlock()
+	p.cleanup()
+	close(done)
+}
+
+func (p *AppPlayer) Run(parent context.Context, apiRecv <-chan ApiRequest, mprisRecv <-chan mpris.MediaPlayer2PlayerCommand) {
+	p.lifecycleMu.Lock()
+	if p.done == nil {
+		p.done = make(chan struct{})
+	}
+	if p.closing {
+		p.lifecycleMu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(parent)
+	p.running = true
+	p.runCancel = cancel
+	done := p.done
+	p.lifecycleMu.Unlock()
+	defer func() {
+		cancel()
+		p.lifecycleMu.Lock()
+		p.closing = true
+		p.lifecycleMu.Unlock()
+		p.cleanup()
+		close(done)
+	}()
+
 	err := p.sess.Dealer().Connect(ctx)
 	if err != nil {
 		p.app.log.WithError(err).Error("failed connecting to dealer")
-		p.Close()
 		return
 	}
 
@@ -658,7 +709,7 @@ func (p *AppPlayer) Run(ctx context.Context, apiRecv <-chan ApiRequest, mprisRec
 
 	for {
 		select {
-		case <-p.stop:
+		case <-ctx.Done():
 			return
 		case pkt, ok := <-apRecv:
 			if !ok {

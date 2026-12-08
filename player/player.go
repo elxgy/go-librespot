@@ -1014,5 +1014,9 @@ func (p *Player) NewStream(ctx context.Context, client *http.Client, spotId libr
 	}
 	succeeded = true
 	streamHandedOff = true
-	return WrapStream(playbackId, requestedId, stream, media, file, decryptedStream), nil
+	result := WrapStream(playbackId, requestedId, stream, media, file, decryptedStream)
+	if httpStream, ok := rawStream.(*audio.HttpChunkedReader); ok {
+		result.cancelIO = httpStream.Cancel
+	}
+	return result, nil
 }

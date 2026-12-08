@@ -600,6 +600,8 @@ func (r *HttpChunkedReader) TotalTime() time.Duration {
 	return sum
 }
 
+func (r *HttpChunkedReader) Cancel() { r.cancel() }
+
 func (r *HttpChunkedReader) Close() error {
 	r.loadMu.Lock()
 	if r.stopLoad != nil {
