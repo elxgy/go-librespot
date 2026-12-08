@@ -79,3 +79,38 @@ func TestSlowObserverDoesNotBlockAudioKey(t *testing.T) {
 	a.Close()
 	_ = remote.Close()
 }
+
+func TestWriteDeadlineDoesNotInterruptReceive(t *testing.T) {
+	local, remote := net.Pipe()
+	defer local.Close()
+	defer remote.Close()
+	keyOut, keyIn := make([]byte, 32), bytes.Repeat([]byte{1}, 32)
+	conn := newShannonConn(local, keyOut, keyIn)
+	peer := newShannonConn(remote, keyIn, keyOut)
+	received := make(chan error, 1)
+	go func() {
+		_, _, err := conn.receivePacket(context.Background())
+		received <- err
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := conn.sendPacket(ctx, PacketTypePing, []byte("blocked")); err == nil {
+		t.Fatal("expected write deadline")
+	}
+	select {
+	case err := <-received:
+		t.Fatalf("receive stopped after write deadline: %v", err)
+	default:
+	}
+	if err := peer.sendPacket(context.Background(), PacketTypeCountryCode, []byte("ok")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-received:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("receive did not complete")
+	}
+}
