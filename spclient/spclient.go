@@ -161,11 +161,6 @@ func (c *Spclient) Request(ctx context.Context, method string, path string, quer
 	return c.innerRequest(ctx, method, reqUrl, query, header, body)
 }
 
-type putStateError struct {
-	ErrorType string `json:"error_type"`
-	Message   string `json:"message"`
-}
-
 func (c *Spclient) PutConnectStateInactive(ctx context.Context, spotConnId string, notify bool) error {
 	resp, err := c.Request(
 		ctx,
@@ -225,11 +220,7 @@ func (c *Spclient) putConnectState(ctx context.Context, spotConnId string, reaso
 		defer func() { _ = resp.Body.Close() }()
 
 		if resp.StatusCode != http.StatusOK {
-			var putError putStateError
-			if err := json.NewDecoder(resp.Body).Decode(&putError); err != nil && err != io.EOF {
-				c.log.Debugf("failed reading error response: %s", err)
-			}
-			reqErr := fmt.Errorf("put state request failed with status %d: %s", resp.StatusCode, putError.Message)
+			reqErr := fmt.Errorf("put state request failed with status %d", resp.StatusCode)
 			if resp.StatusCode == http.StatusTooManyRequests {
 				return nil, backoff.Permanent(&RateLimitedError{RetryAfter: parseRetryAfter(resp.Header), err: reqErr})
 			}
