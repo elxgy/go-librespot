@@ -63,7 +63,7 @@ type Accesspoint struct {
 	generationMu     sync.Mutex
 	generation       chan struct{}
 	generationClosed bool
-	recvChans        map[PacketType][]chan Packet
+	recvChans        map[PacketType][]*packetReceiver
 	recvChansLock    sync.RWMutex
 	lastPongAck      time.Time
 	lastPongAckLock  sync.Mutex
@@ -78,7 +78,7 @@ func NewAccesspoint(log librespot.Logger, addr librespot.GetAddressFunc, deviceI
 		baseCtx = context.Background()
 	}
 	ctx, cancel := context.WithCancel(baseCtx)
-	return &Accesspoint{log: log, baseCtx: baseCtx, ctx: ctx, cancel: cancel, addr: addr, deviceId: deviceId, done: make(chan struct{}), recvChans: make(map[PacketType][]chan Packet)}
+	return &Accesspoint{log: log, baseCtx: baseCtx, ctx: ctx, cancel: cancel, addr: addr, deviceId: deviceId, done: make(chan struct{}), recvChans: make(map[PacketType][]*packetReceiver)}
 }
 
 func (ap *Accesspoint) Done() <-chan struct{} {
@@ -337,10 +337,16 @@ func (ap *Accesspoint) send(ctx context.Context, generation <-chan struct{}, pkt
 	return nil
 }
 
+type packetReceiver struct {
+	c       chan Packet
+	dropped uint64
+}
+
 const recvChanSize = 32
 
 func (ap *Accesspoint) Receive(types ...PacketType) <-chan Packet {
 	ch := make(chan Packet, recvChanSize)
+	recv := &packetReceiver{c: ch}
 	ap.connMu.RLock()
 	select {
 	case <-ap.done:
@@ -353,7 +359,7 @@ func (ap *Accesspoint) Receive(types ...PacketType) <-chan Packet {
 	ap.recvChansLock.Lock()
 	for _, type_ := range types {
 		ll, _ := ap.recvChans[type_]
-		ll = append(ll, ch)
+		ll = append(ll, recv)
 		ap.recvChans[type_] = ll
 	}
 	ap.recvChansLock.Unlock()
@@ -410,13 +416,16 @@ loop:
 				ap.recvChansLock.RUnlock()
 
 				handled := false
-				for _, ch := range ll {
+				for _, recv := range ll {
 					select {
-					case ch <- Packet{Type: pkt, Payload: payload}:
+					case recv.c <- Packet{Type: pkt, Payload: payload}:
 					case <-ap.done:
 						break loop
 					default:
-						ap.log.Warnf("dropping packet %v for slow accesspoint receiver", pkt)
+						recv.dropped++
+						if recv.dropped&(recv.dropped-1) == 0 {
+							ap.log.Warnf("dropped %d packets for slow accesspoint receiver (latest type %v)", recv.dropped, pkt)
+						}
 					}
 					handled = true
 				}
@@ -456,7 +465,8 @@ loop:
 
 	var closedChannels []chan Packet
 	for _, ll := range ap.recvChans {
-		for _, ch := range ll {
+		for _, recv := range ll {
+			ch := recv.c
 			// call close on each channel only once
 			if !slices.Contains(closedChannels, ch) {
 				closedChannels = append(closedChannels, ch)
