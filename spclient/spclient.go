@@ -196,13 +196,17 @@ func (c *Spclient) PutConnectState(ctx context.Context, spotConnId string, reqPr
 	if err != nil {
 		return fmt.Errorf("failed marshalling PutStateRequest: %w", err)
 	}
-	_, err = c.PutConnectStateRaw(ctx, spotConnId, reqProto.GetPutStateReason(), reqBody)
+	_, err = c.putConnectState(ctx, spotConnId, reqProto.GetPutStateReason(), reqBody, false)
 	return err
 }
 
 // PutConnectStateRaw PUTs an already marshalled PutStateRequest so callers can
 // snapshot state on their owner goroutine before handing bytes to a worker.
 func (c *Spclient) PutConnectStateRaw(ctx context.Context, spotConnId string, reason connectpb.PutStateReason, reqBody []byte) (*connectpb.Cluster, error) {
+	return c.putConnectState(ctx, spotConnId, reason, reqBody, true)
+}
+
+func (c *Spclient) putConnectState(ctx context.Context, spotConnId string, reason connectpb.PutStateReason, reqBody []byte, parseCluster bool) (*connectpb.Cluster, error) {
 	respBody, err := backoff.RetryWithData(func() ([]byte, error) {
 		resp, err := c.Request(
 			ctx,
@@ -220,18 +224,12 @@ func (c *Spclient) PutConnectStateRaw(ctx context.Context, spotConnId string, re
 		}
 		defer func() { _ = resp.Body.Close() }()
 
-		if resp.StatusCode != 200 {
+		if resp.StatusCode != http.StatusOK {
 			var putError putStateError
-			if err := json.NewDecoder(resp.Body).Decode(&putError); err != nil {
-				c.log.Debugf("failed reading error response %s", err)
-				return nil, fmt.Errorf("failed reading error response: %w", err)
+			if err := json.NewDecoder(resp.Body).Decode(&putError); err != nil && err != io.EOF {
+				c.log.Debugf("failed reading error response: %s", err)
 			}
-			c.log.Debugf("put state request failed with status %d: %s", resp.StatusCode, putError.Message)
 			reqErr := fmt.Errorf("put state request failed with status %d: %s", resp.StatusCode, putError.Message)
-
-			// 4xx isn't transient: retrying (especially a 429) just adds load, and the next
-			// transition re-sends state anyway. Stop here; a 429 carries a cooldown for a
-			// coalesced resend. Only 5xx / network errors keep the retry budget.
 			if resp.StatusCode == http.StatusTooManyRequests {
 				return nil, backoff.Permanent(&RateLimitedError{RetryAfter: parseRetryAfter(resp.Header), err: reqErr})
 			}
@@ -239,13 +237,23 @@ func (c *Spclient) PutConnectStateRaw(ctx context.Context, spotConnId string, re
 				return nil, backoff.Permanent(reqErr)
 			}
 			return nil, reqErr
-		} else {
-			c.log.Debugf("put connect state because %s", reason)
-			return io.ReadAll(resp.Body)
 		}
+		c.log.Debugf("put connect state because %s", reason)
+		if !parseCluster {
+			return nil, nil
+		}
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return nil, backoff.Permanent(fmt.Errorf("failed reading Cluster response: %w", err))
+		}
+		return body, nil
 	}, backoff.WithContext(backoff.WithMaxRetries(backoff.NewConstantBackOff(1*time.Second), 2), ctx))
 	if err != nil {
 		return nil, err
+	}
+
+	if !parseCluster {
+		return nil, nil
 	}
 
 	var cluster connectpb.Cluster
