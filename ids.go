@@ -12,12 +12,75 @@ import (
 
 var UriRegexp = regexp.MustCompile("^spotify:([a-z]+):([0-9a-zA-Z]{21,22})$")
 
-func InferSpotifyIdTypeFromContextUri(uri string) SpotifyIdType {
-	if strings.HasPrefix(uri, "spotify:episode:") || strings.HasPrefix(uri, "spotify:show:") {
-		return SpotifyIdTypeEpisode
+// ContextUriType extracts the type segment of a Spotify context URI,
+// handling user-scoped URIs like spotify:user:<name>:playlist:<id>.
+func ContextUriType(uri string) string {
+	parts := strings.Split(uri, ":")
+	if len(parts) < 3 || parts[0] != "spotify" {
+		return ""
 	}
 
-	return SpotifyIdTypeTrack
+	if parts[1] == "user" && len(parts) >= 4 {
+		return parts[3]
+	}
+
+	return parts[1]
+}
+
+// InferSpotifyIdTypeFromContextUri returns the item type held by a context URI,
+// or SpotifyIdTypeUnknown for unrecognized URIs.
+func InferSpotifyIdTypeFromContextUri(uri string) SpotifyIdType {
+	switch ContextUriType(uri) {
+	case "episode", "show", "chapter", "audiobook":
+		return SpotifyIdTypeEpisode
+
+	case "album", "artist", "playlist", "track", "station", "dailymix",
+		"collection", "top", "trackset", "list", "local", "concept",
+		"running", "genre", "radio", "folder":
+		if strings.HasSuffix(uri, ":collection:your-episodes") {
+			return SpotifyIdTypeEpisode
+		}
+		return SpotifyIdTypeTrack
+
+	default:
+		return SpotifyIdTypeUnknown
+	}
+}
+
+// WebApiTrackListUri is the placeholder URI the Web API attaches to inline
+// item lists played via "uris" rather than "context_uri".
+const WebApiTrackListUri = "spotify:webapi"
+
+// IsWebApiTrackListUri reports whether uri is WebApiTrackListUri, with or
+// without a trailing id segment.
+func IsWebApiTrackListUri(uri string) bool {
+	return uri == WebApiTrackListUri || strings.HasPrefix(uri, WebApiTrackListUri+":")
+}
+
+// InferSpotifyIdTypeFromContext infers the item type of a context, falling back
+// to its inline items for bare or spotify:webapi track lists.
+func InferSpotifyIdTypeFromContext(ctx *connectpb.Context) SpotifyIdType {
+	if uri := ctx.GetUri(); uri != "" && !IsWebApiTrackListUri(uri) {
+		return InferSpotifyIdTypeFromContextUri(uri)
+	}
+
+	hasItems := false
+	for _, page := range ctx.GetPages() {
+		for _, track := range page.Tracks {
+			hasItems = true
+			if m := UriRegexp.FindStringSubmatch(track.Uri); m != nil {
+				switch typ := SpotifyIdType(m[1]); typ {
+				case SpotifyIdTypeTrack, SpotifyIdTypeEpisode:
+					return typ
+				}
+			}
+		}
+	}
+
+	if hasItems {
+		return SpotifyIdTypeTrack
+	}
+	return SpotifyIdTypeUnknown
 }
 
 func ContextTrackToProvidedTrack(typ SpotifyIdType, track *connectpb.ContextTrack) *connectpb.ProvidedTrack {
@@ -56,6 +119,10 @@ const (
 	SpotifyIdTypeTrack    SpotifyIdType = "track"
 	SpotifyIdTypeEpisode  SpotifyIdType = "episode"
 	SpotifyIdTypePlaylist SpotifyIdType = "playlist"
+	SpotifyIdTypeAlbum    SpotifyIdType = "album"
+	SpotifyIdTypeArtist   SpotifyIdType = "artist"
+	SpotifyIdTypeShow     SpotifyIdType = "show"
+	SpotifyIdTypeUnknown  SpotifyIdType = ""
 )
 
 type SpotifyId struct {

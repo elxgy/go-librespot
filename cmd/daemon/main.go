@@ -74,7 +74,7 @@ func NewApp(cfg *Config) (app *App, err error) {
 	})
 
 	app.log = &librespot.LogrusAdapter{Log: log.NewEntry(logger)}
-	app.client = &http.Client{Timeout: 30 * time.Second}
+	app.client = librespot.NewHttpClient()
 
 	app.deviceType, err = parseDeviceType(cfg.DeviceType)
 	if err != nil {

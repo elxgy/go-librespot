@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
@@ -91,7 +92,9 @@ func (c *Spclient) innerRequest(ctx context.Context, method string, reqUrl *url.
 	req.Header.Set("Client-Token", c.clientToken)
 
 	if body != nil {
-		req.Header.Set("Content-Type", "application/x-protobuf")
+		if req.Header.Get("Content-Type") == "" {
+			req.Header.Set("Content-Type", "application/x-protobuf")
+		}
 
 		req.GetBody = func() (io.ReadCloser, error) {
 			return io.NopCloser(bytes.NewReader(body)), nil
@@ -159,6 +162,30 @@ func (c *Spclient) WebApiRequest(ctx context.Context, method string, path string
 func (c *Spclient) Request(ctx context.Context, method string, path string, query url.Values, header http.Header, body []byte) (*http.Response, error) {
 	reqUrl := c.baseUrl.JoinPath(path)
 	return c.innerRequest(ctx, method, reqUrl, query, header, body)
+}
+
+// RequestHm issues a request against an hm:// spclient URL, keeping any raw
+// query string verbatim instead of percent-encoding "?" via JoinPath.
+func (c *Spclient) RequestHm(ctx context.Context, method string, hmUrl string, header http.Header, body []byte) (*http.Response, error) {
+	reqUrl, err := c.hmRequestUrl(hmUrl)
+	if err != nil {
+		return nil, err
+	}
+
+	return c.innerRequest(ctx, method, reqUrl, nil, header, body)
+}
+
+func (c *Spclient) hmRequestUrl(hmUrl string) (*url.URL, error) {
+	if !strings.HasPrefix(hmUrl, "hm://") {
+		return nil, fmt.Errorf("invalid hm url: %s", hmUrl)
+	}
+
+	path, rawQuery, _ := strings.Cut(strings.TrimPrefix(hmUrl, "hm://"), "?")
+
+	reqUrl := c.baseUrl.JoinPath(path)
+	reqUrl.RawQuery = rawQuery
+
+	return reqUrl, nil
 }
 
 func (c *Spclient) PutConnectStateInactive(ctx context.Context, spotConnId string, notify bool) error {
@@ -456,6 +483,21 @@ func (e *ContextResolveError) IsAccessDenied() bool {
 }
 
 func (c *Spclient) ContextResolve(ctx context.Context, uri string) (*connectpb.Context, error) {
+	if librespot.InferSpotifyIdTypeFromContextUri(uri) == librespot.SpotifyIdTypeUnknown {
+		return nil, fmt.Errorf("unsupported context type: %s", uri)
+	}
+
+	// Build playlists via the playlist service so mixed track+episode playlists
+	// keep their episodes; fall back to context-resolve on any failure so
+	// callers still receive ContextResolveError on refusals.
+	if id, err := librespot.SpotifyIdFromUri(uri); err == nil && id.Type() == librespot.SpotifyIdTypePlaylist {
+		spotCtx, err := c.PlaylistContext(ctx, *id)
+		if err == nil {
+			return spotCtx, nil
+		}
+		c.log.WithError(err).Debugf("failed building playlist context for %s, resolving it instead", uri)
+	}
+
 	resp, err := c.Request(ctx, "GET", fmt.Sprintf("/context-resolve/v1/%s", uri), nil, nil, nil)
 	if err != nil {
 		return nil, err
