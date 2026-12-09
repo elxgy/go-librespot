@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -22,11 +23,23 @@ func (e KeyProviderError) Error() string {
 	return fmt.Sprintf("failed retrieving aes key with code %d", e.Code)
 }
 
+// A live accesspoint answers a key request within a round trip, so a request
+// left unanswered for keyRequestTimeout was most likely sent on a connection
+// that went silent: that connection is dropped and the request sent again on
+// the one that replaces it, which keyRetryTimeout leaves time to establish.
+const (
+	keyRequestTimeout = 5 * time.Second
+	keyRetryTimeout   = 15 * time.Second
+)
+
+var errKeyRequestTimeout = fmt.Errorf("aes key request timed out: %w", context.DeadlineExceeded)
+
 type requestAccesspoint interface {
 	Done() <-chan struct{}
 	GenerationDone() <-chan struct{}
 	Receive(...ap.PacketType) <-chan ap.Packet
-	SendForGeneration(context.Context, <-chan struct{}, ap.PacketType, []byte) error
+	SendConnForGeneration(context.Context, <-chan struct{}, ap.PacketType, []byte) (ap.ConnID, error)
+	DropConn(ap.ConnID)
 }
 
 type KeyProvider struct {
@@ -88,6 +101,11 @@ func (p *KeyProvider) warnInvalidSeq(seq uint32) {
 	}
 }
 
+type sentKeyRequest struct {
+	conn       ap.ConnID
+	generation <-chan struct{}
+}
+
 type keyRequest struct {
 	ctx        context.Context
 	generation <-chan struct{}
@@ -95,6 +113,7 @@ type keyRequest struct {
 	gid        []byte
 	fileId     []byte
 	resp       chan keyResponse
+	sent       chan sentKeyRequest
 }
 
 type keyResponse struct {
@@ -102,7 +121,7 @@ type keyResponse struct {
 	err error
 }
 
-func NewAudioKeyProvider(log librespot.Logger, ap *ap.Accesspoint, baseCtx context.Context) *KeyProvider {
+func NewAudioKeyProvider(log librespot.Logger, ap requestAccesspoint, baseCtx context.Context) *KeyProvider {
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
@@ -164,12 +183,18 @@ func (p *KeyProvider) recvLoop() {
 			_ = binary.Write(&buf, binary.BigEndian, req.seq)
 			_ = binary.Write(&buf, binary.BigEndian, uint16(0))
 
-			if err := p.ap.SendForGeneration(req.ctx, req.generation, ap.PacketTypeRequestKey, buf.Bytes()); err != nil {
+			conn, err := p.ap.SendConnForGeneration(req.ctx, req.generation, ap.PacketTypeRequestKey, buf.Bytes())
+			if err != nil {
 				p.takeRequest(req.seq)
 				req.resp <- keyResponse{err: fmt.Errorf("failed sending key request for file %s, gid: %s: %w",
 					hex.EncodeToString(req.fileId), librespot.GidToBase62(req.gid), err)}
 				continue
 			}
+			sent := sentKeyRequest{conn: conn}
+			if req.generation == nil {
+				sent.generation = p.ap.GenerationDone()
+			}
+			req.sent <- sent
 
 			p.log.Debugf("requested aes key for file %s, gid: %s", hex.EncodeToString(req.fileId), librespot.GidToBase62(req.gid))
 		}
@@ -177,14 +202,36 @@ func (p *KeyProvider) recvLoop() {
 }
 
 func (p *KeyProvider) Request(ctx context.Context, gid []byte, fileId []byte) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
+	key, err := p.request(ctx, gid, fileId, keyRequestTimeout, p.ap.GenerationDone())
+	if errors.Is(err, errKeyRequestTimeout) {
+		p.log.Warnf("no aes key for file %s after %.0fs, retrying on a new accesspoint connection",
+			hex.EncodeToString(fileId), keyRequestTimeout.Seconds())
+		// Pass nil generation so the retry waits for the dropped connection to be
+		// replaced and adopts the replacement generation once written.
+		key, err = p.request(ctx, gid, fileId, keyRetryTimeout, nil)
+	}
+
+	return key, err
+}
+
+func (p *KeyProvider) request(ctx context.Context, gid []byte, fileId []byte, timeout time.Duration, generation <-chan struct{}) ([]byte, error) {
 	done := p.ap.Done()
-	generation := p.ap.GenerationDone()
+	select {
+	case <-done:
+		return nil, ap.ErrAccesspointClosed
+	default:
+	}
 
 	p.startReceiving()
 
-	req := keyRequest{ctx: ctx, generation: generation, gid: gid, fileId: fileId, resp: make(chan keyResponse, 1)}
+	req := keyRequest{
+		ctx:        ctx,
+		generation: generation,
+		gid:        gid,
+		fileId:     fileId,
+		resp:       make(chan keyResponse, 1),
+		sent:       make(chan sentKeyRequest, 1),
+	}
 	p.reqsMu.Lock()
 	req.seq = p.nextSeq
 	p.nextSeq++
@@ -193,37 +240,73 @@ func (p *KeyProvider) Request(ctx context.Context, gid []byte, fileId []byte) ([
 	p.putRequest(req)
 	defer p.takeRequest(req.seq)
 
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
 	select {
 	case <-done:
 		return nil, ap.ErrAccesspointClosed
 	case <-generation:
 		return nil, ap.ErrAccesspointReconnected
 	case p.reqChan <- req:
+	case <-timer.C:
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, errKeyRequestTimeout
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
 
-	var resp keyResponse
-	select {
-	case resp = <-req.resp:
+	sentCh := req.sent
+	var sentConn ap.ConnID
+	var hasSentConn bool
+
+	for {
 		select {
+		case resp := <-req.resp:
+			if generation != nil {
+				select {
+				case <-generation:
+					return nil, ap.ErrAccesspointReconnected
+				default:
+				}
+			}
+			if resp.err != nil {
+				return nil, resp.err
+			}
+			return resp.key, nil
+		case sent := <-sentCh:
+			sentCh = nil
+			sentConn = sent.conn
+			hasSentConn = true
+			if generation == nil {
+				generation = sent.generation
+			}
+		case <-timer.C:
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if !hasSentConn {
+				select {
+				case sent := <-sentCh:
+					sentConn = sent.conn
+					hasSentConn = true
+				default:
+				}
+			}
+			if hasSentConn {
+				p.ap.DropConn(sentConn)
+			}
+			return nil, errKeyRequestTimeout
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-done:
+			return nil, ap.ErrAccesspointClosed
 		case <-generation:
 			return nil, ap.ErrAccesspointReconnected
-		default:
 		}
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-done:
-		return nil, ap.ErrAccesspointClosed
-	case <-generation:
-		return nil, ap.ErrAccesspointReconnected
 	}
-
-	if resp.err != nil {
-		return nil, resp.err
-	}
-
-	return resp.key, nil
 }
 
 func (p *KeyProvider) putRequest(req keyRequest) {

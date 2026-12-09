@@ -13,6 +13,7 @@ import (
 
 	"github.com/cenkalti/backoff/v4"
 	librespot "github.com/elxgy/go-librespot"
+	pb "github.com/elxgy/go-librespot/proto/spotify"
 )
 
 type stubAddr string
@@ -60,7 +61,7 @@ func TestPongAckTickerStopsWhenConnNil(t *testing.T) {
 			ap.pongAckTicker()
 		}()
 
-		time.Sleep(pongAckInterval + time.Nanosecond)
+		time.Sleep(pongAckInterval + pongAckMargin + time.Nanosecond)
 		synctest.Wait()
 
 		ap.Close()
@@ -180,4 +181,152 @@ func TestCloseCancelsReconnectBackoff(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("reconnect backoff kept running after Close")
 	}
+}
+
+func TestConnectGivesUpOnASilentAccesspoint(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		if conn, err := ln.Accept(); err == nil {
+			accepted <- conn
+		}
+	}()
+	defer func() {
+		select {
+		case conn := <-accepted:
+			_ = conn.Close()
+		default:
+		}
+	}()
+
+	prev := handshakeTimeout
+	handshakeTimeout = 100 * time.Millisecond
+	defer func() { handshakeTimeout = prev }()
+
+	ap := NewAccesspoint(&librespot.NullLogger{}, func(context.Context) string { return ln.Addr().String() }, "", context.Background())
+	defer ap.Close()
+
+	done := make(chan error, 1)
+	go func() { done <- ap.connect(context.Background(), &pb.LoginCredentials{}) }()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected the handshake with a silent accesspoint to fail")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the handshake with a silent accesspoint never gave up")
+	}
+}
+
+func TestDropConnClosesOnlyTheConnectionItNames(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		accesspoint := NewAccesspoint(&librespot.NullLogger{}, nil, "", context.Background())
+		defer accesspoint.Close()
+
+		first := attachFakeAP(accesspoint, time.Hour, time.Hour)
+		sentOn, err := accesspoint.SendConn(context.Background(), PacketTypeRequestKey, []byte("key request"))
+		if err != nil {
+			t.Fatalf("send: %v", err)
+		}
+		second := attachFakeAP(accesspoint, time.Hour, time.Hour)
+		synctest.Wait()
+		if !first.isClosed() {
+			t.Fatal("the replaced connection is still open")
+		}
+
+		accesspoint.DropConn(sentOn)
+		synctest.Wait()
+		if second.isClosed() {
+			t.Fatal("dropping a replaced connection closed its replacement")
+		}
+
+		current, err := accesspoint.SendConn(context.Background(), PacketTypeRequestKey, []byte("key request"))
+		if err != nil {
+			t.Fatalf("send: %v", err)
+		}
+
+		accesspoint.DropConn(current)
+		synctest.Wait()
+		if !second.isClosed() {
+			t.Fatal("dropping the current connection left it open")
+		}
+	})
+}
+
+func TestDropConnDoesNotWaitForAReconnection(t *testing.T) {
+	accesspoint := NewAccesspoint(&librespot.NullLogger{}, nil, "", context.Background())
+	defer accesspoint.Close()
+
+	accesspoint.connMu.Lock()
+	defer accesspoint.connMu.Unlock()
+
+	dropped := make(chan struct{})
+	go func() {
+		accesspoint.DropConn(0)
+		close(dropped)
+	}()
+
+	select {
+	case <-dropped:
+	case <-time.After(time.Second):
+		t.Fatal("DropConn waited for a reconnection in progress")
+	}
+}
+
+func TestSendAfterDropConnWaitsForTheReplacement(t *testing.T) {
+	for i := 0; i < 300; i++ {
+		accesspoint := NewAccesspoint(&librespot.NullLogger{}, nil, "", context.Background())
+		attachFakeAP(accesspoint, time.Hour, time.Hour)
+		accesspoint.Receive(PacketTypeAesKey)
+
+		current, err := accesspoint.SendConn(context.Background(), PacketTypeRequestKey, []byte("key request"))
+		if err != nil {
+			t.Fatalf("send: %v", err)
+		}
+		accesspoint.DropConn(current)
+
+		sent := make(chan error, 1)
+		go func() {
+			_, err := accesspoint.SendConn(context.Background(), PacketTypeRequestKey, []byte("key request"))
+			sent <- err
+		}()
+		if err := <-sent; !errors.Is(err, ErrAccesspointClosed) {
+			t.Fatalf("after %d drops, a send right after DropConn failed with %q instead of waiting for the replacement", i+1, err)
+		}
+		accesspoint.Close()
+	}
+}
+
+func TestSilentConnectionIsDroppedSoonAfterItsLastPongAck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		accesspoint := NewAccesspoint(&librespot.NullLogger{}, nil, "", context.Background())
+		defer accesspoint.Close()
+
+		f := attachFakeAP(accesspoint, time.Second, pongAckInterval)
+		start := time.Now()
+		accesspoint.Receive(PacketTypeAesKey)
+
+		time.Sleep(10 * time.Minute)
+		synctest.Wait()
+		select {
+		case <-f.closed:
+			t.Fatalf("a connection whose pongs were acknowledged was dropped after %v", f.closedAfter(start))
+		default:
+		}
+
+		f.cut.Store(true)
+		lastAck := f.lastAckAt()
+
+		<-f.closed
+		if silent := f.closedAfter(lastAck); silent > pongAckInterval+pongAckMargin {
+			t.Fatalf("a silent connection was dropped %v after its last PongAck, want at most %v",
+				silent, pongAckInterval+pongAckMargin)
+		}
+	})
 }
