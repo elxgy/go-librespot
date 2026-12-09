@@ -5,10 +5,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
-	"net/http"
 	"os"
 	"strings"
-	"time"
 
 	librespot "github.com/elxgy/go-librespot"
 	"github.com/elxgy/go-librespot/apresolve"
@@ -69,7 +67,7 @@ func NewSessionFromConfigDir(ctx context.Context, log librespot.Logger, opts Opt
 		}
 	}
 
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := librespot.NewHttpClient()
 	resolver := apresolve.NewApResolver(log, client)
 
 	callbackPort := opts.CallbackPort
