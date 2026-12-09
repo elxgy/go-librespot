@@ -19,8 +19,8 @@ import (
 	"github.com/elxgy/go-librespot/playplay"
 
 	"github.com/elxgy/go-librespot/apresolve"
-	"github.com/elxgy/go-librespot/player"
 	"github.com/elxgy/go-librespot/cache"
+	"github.com/elxgy/go-librespot/player"
 	devicespb "github.com/elxgy/go-librespot/proto/spotify/connectstate/devices"
 	"github.com/elxgy/go-librespot/session"
 	"github.com/elxgy/go-librespot/zeroconf"
@@ -432,10 +432,10 @@ type Config struct {
 	ZeroconfBackend               string    `koanf:"zeroconf_backend"`
 	DisableAutoplay               bool      `koanf:"disable_autoplay"`
 	ZeroconfInterfacesToAdvertise []string  `koanf:"zeroconf_interfaces_to_advertise"`
-	MprisEnabled                   bool      `koanf:"mpris_enabled"`
-	FlacEnabled                    bool      `koanf:"flac_enabled"`
-	CacheEnabled                   bool      `koanf:"cache_enabled"`
-	CacheSizeLimit                 string    `koanf:"cache_size_limit"`
+	MprisEnabled                  bool      `koanf:"mpris_enabled"`
+	FlacEnabled                   bool      `koanf:"flac_enabled"`
+	CacheEnabled                  bool      `koanf:"cache_enabled"`
+	CacheSizeLimit                string    `koanf:"cache_size_limit"`
 	Server                        struct {
 		Enabled     bool   `koanf:"enabled"`
 		Address     string `koanf:"address"`

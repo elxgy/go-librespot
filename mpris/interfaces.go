@@ -197,6 +197,7 @@ func (p MediaPlayer2PlayerInterface) Play() *dbus.Error {
 		},
 	)
 }
+
 // SeekBy is the MPRIS Seek method, exported under that name (see
 // playerMethodNames). Called Seek in Go it would look like io.Seeker with the
 // wrong signature, which go vet rejects.
