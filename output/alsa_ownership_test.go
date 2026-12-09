@@ -99,12 +99,12 @@ func TestALSAPCMClosedOnReadError(t *testing.T) {
 	}
 	defer func() { _ = out.Close() }()
 
-	if err := out.Resume(); err != nil {
-		t.Fatal(err)
-	}
 	out.lock.Lock()
 	genBefore := out.gen
 	out.lock.Unlock()
+	if err := out.Resume(); err != nil {
+		t.Fatal(err)
+	}
 
 	var gotErr error
 	select {
@@ -136,7 +136,7 @@ func TestALSAPCMClosedOnReadError(t *testing.T) {
 	if !closed {
 		t.Fatal("output was not marked closed after read error")
 	}
-	if genAfter <= genBefore {
-		t.Fatalf("gen did not advance after read error: before=%d after=%d", genBefore, genAfter)
+	if genAfter < genBefore+2 {
+		t.Fatalf("gen did not advance across setup and read error: before=%d after=%d", genBefore, genAfter)
 	}
 }

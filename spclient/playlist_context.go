@@ -130,7 +130,7 @@ func playlistContextPage(playlist librespot.SpotifyId, list *playlist4pb.Selecte
 			"added_by_username": addedBy,
 			"highlight_id":      uid,
 		}
-		if attrs.Timestamp != nil {
+		if attrs != nil && attrs.Timestamp != nil {
 			metadata["added_at"] = strconv.FormatInt(attrs.GetTimestamp(), 10)
 		}
 		for _, attr := range attrs.GetFormatAttributes() {

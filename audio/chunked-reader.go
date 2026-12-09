@@ -21,9 +21,6 @@ import (
 const (
 	DefaultChunkSize = 1024 * 1024
 	PrefetchCount    = 3
-
-	// chunkResponseHeaderTimeout bounds time-to-headers for a CDN request.
-	chunkResponseHeaderTimeout = 10 * time.Second
 )
 
 // chunkReadTimeout bounds a full chunk download (headers + 1 MiB body,
@@ -100,7 +97,7 @@ func newChunkHTTPClient(caller *http.Client) *http.Client {
 	// Carry over the caller's transport settings but drop its Timeout: a
 	// whole-body timeout (e.g. 30s) cannot fit a 1 MiB chunk on a slow link,
 	// and no timeout at all would leave chunk fetches unbounded. The reader
-	// bounds requests itself via chunkResponseHeaderTimeout and the per-chunk
+	// bounds requests itself via chunkStallTimeout and the per-chunk
 	// context deadline.
 	return &http.Client{
 		Transport:     caller.Transport,
