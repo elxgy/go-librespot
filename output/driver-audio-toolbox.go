@@ -164,26 +164,11 @@ func (out *toolboxOutput) bufferSamples(buffer C.AudioQueueBufferRef) {
 		return
 	}
 	data := make([]float32, out.bufferSize)
-	readResult := ReadSamples(out.reader, data)
-	n, err := readResult.N, readResult.Err
+	n := out.readSamples(data)
 	if out.closing.Load() {
 		return
 	}
-	if err != nil && !errors.Is(err, io.EOF) {
-		// The reader is dead: retire the device and report without blocking
-		// the callback or disposing its own queue from inside it.
-		out.closing.Store(true)
-		select {
-		case out.err <- TagOutputError(readResult, fmt.Errorf("error reading samples: %w", err)):
-		default:
-		}
-		return
-	}
 
-	// A reader EOF is a natural end of stream (the pipe driver pauses on
-	// it): keep the queue cycling with whatever was read — possibly zero
-	// samples — so the next track reuses this device, and never surface the
-	// end as an error stop.
 	C.memcpy(unsafe.Pointer(buffer.mAudioData), unsafe.Pointer(&data[0]), C.size_t(n*4))
 	buffer.mAudioDataByteSize = C.UInt32(n * 4)
 
@@ -191,6 +176,28 @@ func (out *toolboxOutput) bufferSamples(buffer C.AudioQueueBufferRef) {
 	if status != C.noErr && !out.closing.Load() {
 		log.Errorf("error queuing samples for output: %v", status)
 	}
+}
+
+// readSamples fills data from the reader and returns how many samples to
+// enqueue. The queue owns only a few buffers and hands each back solely
+// through this callback, so every buffer must be re-enqueued: an empty read
+// (as at a track switch or EOF) or a failed one therefore plays silence, since
+// AudioQueueEnqueueBuffer rejects an empty buffer. Samples read alongside an
+// error still play, and reader EOF is not surfaced as an error stop.
+func (out *toolboxOutput) readSamples(data []float32) int {
+	readResult := ReadSamples(out.reader, data)
+	n, err := readResult.N, readResult.Err
+	if err != nil && !errors.Is(err, io.EOF) {
+		select {
+		case out.err <- TagOutputError(readResult, fmt.Errorf("error reading samples: %w", err)):
+		default:
+		}
+	}
+	if n <= 0 {
+		clear(data)
+		return len(data)
+	}
+	return n
 }
 
 //export audioCallback

@@ -356,6 +356,16 @@ func floatLeToS32Le(floats []float32) []C.int32_t {
 	return ints
 }
 
+// closePcmAfterError closes the PCM handle when outputLoop stops on an error,
+// marks the output closed, and advances gen so stale loops cannot act on a
+// reopened handle. Must be called with out.lock held.
+func (out *alsaOutput) closePcmAfterError(pcmHandle *C.snd_pcm_t) {
+	_ = C.snd_pcm_close(pcmHandle)
+	out.pcmHandle = nil
+	out.closed = true
+	out.gen++
+}
+
 func (out *alsaOutput) outputLoop(pcmHandle *C.snd_pcm_t, gen uint64) {
 	floats := make([]float32, out.channels*out.periodSize)
 
@@ -432,9 +442,8 @@ func (out *alsaOutput) outputLoop(pcmHandle *C.snd_pcm_t, gen uint64) {
 				shorts := floatLeToS16Le(floats)
 				data = unsafe.Pointer(&shorts[0])
 			default:
+				out.closePcmAfterError(pcmHandle)
 				out.err <- TagOutputError(readResult, fmt.Errorf("unsupported PCM format: %s", pcmFormatName(out.pcmFormat)))
-				out.closed = true
-				out.gen++
 				out.lock.Unlock()
 				return
 			}
@@ -445,9 +454,8 @@ func (out *alsaOutput) outputLoop(pcmHandle *C.snd_pcm_t, gen uint64) {
 				if errCode < 0 {
 					// Failed to recover from this error. Close the output and
 					// report the error.
+					out.closePcmAfterError(pcmHandle)
 					out.err <- TagOutputError(readResult, out.alsaError("snd_pcm_recover", C.int(errCode)))
-					out.closed = true
-					out.gen++
 					out.lock.Unlock()
 					return
 				}
@@ -487,9 +495,8 @@ func (out *alsaOutput) outputLoop(pcmHandle *C.snd_pcm_t, gen uint64) {
 			return
 		} else if err != nil {
 			// Got some other error. Close the output and report the error.
+			out.closePcmAfterError(pcmHandle)
 			out.err <- TagOutputError(readResult, err)
-			out.closed = true
-			out.gen++
 			out.lock.Unlock()
 			return
 		}
