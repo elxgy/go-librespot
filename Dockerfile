@@ -1,6 +1,6 @@
-FROM alpine:3.23 AS build
+FROM golang:1.27.5-alpine3.24 AS build
 
-RUN apk update && apk -U --no-cache add go alsa-lib-dev libogg-dev libvorbis-dev flac-dev gcc musl-dev
+RUN apk update && apk -U --no-cache add alsa-lib-dev libogg-dev libvorbis-dev flac-dev gcc musl-dev
 
 WORKDIR /src
 
@@ -10,7 +10,7 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=1 go build -v ./cmd/daemon
 
-FROM alpine:3.23
+FROM alpine:3.24
 
 RUN apk update && apk -U --no-cache add libpulse avahi libgcc gcompat alsa-lib
 
