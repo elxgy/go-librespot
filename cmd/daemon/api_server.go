@@ -16,6 +16,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	librespot "github.com/elxgy/go-librespot"
+	metadatapb "github.com/elxgy/go-librespot/proto/spotify/metadata"
 	"github.com/rs/cors"
 )
 
@@ -153,46 +154,72 @@ func (p *AppPlayer) newApiResponseStatusTrack(media *librespot.Media, position i
 	if media.IsTrack() {
 		track := media.Track()
 
-		var artists []string
-		for _, a := range track.Artist {
-			artists = append(artists, *a.Name)
+		artists := make([]string, 0, len(track.GetArtist()))
+		for _, a := range track.GetArtist() {
+			artists = append(artists, a.GetName())
 		}
 
-		albumCoverId := librespot.GetBestImageIdForSize(track.Album.Cover, imageSize)
-		if albumCoverId == nil && track.Album.CoverGroup != nil {
-			albumCoverId = librespot.GetBestImageIdForSize(track.Album.CoverGroup.Image, imageSize)
+		albumCoverId := librespot.GetBestImageIdForSize(track.GetAlbum().GetCover(), imageSize)
+		if albumCoverId == nil {
+			albumCoverId = librespot.GetBestImageIdForSize(track.GetAlbum().GetCoverGroup().GetImage(), imageSize)
 		}
 
 		return &ApiResponseStatusTrack{
-			Uri:           librespot.SpotifyIdFromGid(librespot.SpotifyIdTypeTrack, track.Gid).Uri(),
-			Name:          *track.Name,
+			Uri:           gidUri(librespot.SpotifyIdTypeTrack, track.GetGid()),
+			Name:          track.GetName(),
 			ArtistNames:   artists,
-			AlbumName:     *track.Album.Name,
-			AlbumCoverUrl: p.prodInfo.ImageUrl(albumCoverId),
+			AlbumName:     track.GetAlbum().GetName(),
+			AlbumCoverUrl: p.imageUrl(albumCoverId),
 			Position:      position,
-			Duration:      int(*track.Duration),
-			ReleaseDate:   track.Album.Date.String(),
-			TrackNumber:   int(*track.Number),
-			DiscNumber:    int(*track.DiscNumber),
+			Duration:      int(track.GetDuration()),
+			ReleaseDate:   releaseDate(track.GetAlbum().GetDate()),
+			TrackNumber:   int(track.GetNumber()),
+			DiscNumber:    int(track.GetDiscNumber()),
 		}
 	} else {
 		episode := media.Episode()
 
-		albumCoverId := librespot.GetBestImageIdForSize(episode.CoverImage.Image, imageSize)
+		albumCoverId := librespot.GetBestImageIdForSize(episode.GetCoverImage().GetImage(), imageSize)
+
+		artists := []string{}
+		if show := episode.GetShow().GetName(); show != "" {
+			artists = append(artists, show)
+		}
 
 		return &ApiResponseStatusTrack{
-			Uri:           librespot.SpotifyIdFromGid(librespot.SpotifyIdTypeEpisode, episode.Gid).Uri(),
-			Name:          *episode.Name,
-			ArtistNames:   []string{*episode.Show.Name},
-			AlbumName:     *episode.Show.Name,
-			AlbumCoverUrl: p.prodInfo.ImageUrl(albumCoverId),
+			Uri:           gidUri(librespot.SpotifyIdTypeEpisode, episode.GetGid()),
+			Name:          episode.GetName(),
+			ArtistNames:   artists,
+			AlbumName:     episode.GetShow().GetName(),
+			AlbumCoverUrl: p.imageUrl(albumCoverId),
 			Position:      position,
-			Duration:      int(*episode.Duration),
+			Duration:      int(episode.GetDuration()),
 			ReleaseDate:   "",
 			TrackNumber:   0,
 			DiscNumber:    0,
 		}
 	}
+}
+
+func (p *AppPlayer) imageUrl(fileId []byte) *string {
+	if p.prodInfo == nil {
+		return nil
+	}
+	return p.prodInfo.ImageUrl(fileId)
+}
+
+func releaseDate(date *metadatapb.Date) string {
+	if date == nil {
+		return ""
+	}
+	return date.String()
+}
+
+func gidUri(typ librespot.SpotifyIdType, gid []byte) string {
+	if len(gid) != 16 {
+		return ""
+	}
+	return librespot.SpotifyIdFromGid(typ, gid).Uri()
 }
 
 type ApiResponseStatus struct {
