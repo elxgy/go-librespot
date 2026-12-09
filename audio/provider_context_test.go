@@ -41,18 +41,20 @@ type replacementAP struct {
 func (a *replacementAP) Done() <-chan struct{}                     { return a.done }
 func (a *replacementAP) GenerationDone() <-chan struct{}           { return a.generation }
 func (a *replacementAP) Receive(...ap.PacketType) <-chan ap.Packet { return a.packets }
-func (a *replacementAP) SendForGeneration(ctx context.Context, generation <-chan struct{}, _ ap.PacketType, _ []byte) error {
+func (a *replacementAP) SendConnForGeneration(ctx context.Context, generation <-chan struct{}, _ ap.PacketType, _ []byte) (ap.ConnID, error) {
 	close(a.sent)
 	if a.sendImmediately {
-		return nil
+		return 1, nil
 	}
 	select {
 	case <-generation:
-		return ap.ErrAccesspointReconnected
+		return 0, ap.ErrAccesspointReconnected
 	case <-ctx.Done():
-		return ctx.Err()
+		return 0, ctx.Err()
 	}
 }
+
+func (a *replacementAP) DropConn(ap.ConnID) {}
 
 func TestKeyRequestFailsOnConnectionReplacementAfterSend(t *testing.T) {
 	a := &replacementAP{done: make(chan struct{}), generation: make(chan struct{}), packets: make(chan ap.Packet), sent: make(chan struct{})}
