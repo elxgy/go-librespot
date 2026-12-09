@@ -113,7 +113,8 @@ func newPulseAudioOutput(opts *NewOutputOptions) (*pulseAudioOutput, error) {
 }
 
 func (out *pulseAudioOutput) float32Reader(buf []float32) (int, error) {
-	n, err := out.reader.Read(buf)
+	readResult := ReadSamples(out.reader, buf)
+	n, err := readResult.N, readResult.Err
 	if err != nil {
 		if err == io.EOF {
 			// Might happen, so translate this error message.
@@ -123,7 +124,7 @@ func (out *pulseAudioOutput) float32Reader(buf []float32) (int, error) {
 		// Encountered another error. This will result in a stopped player, so
 		// send the error back to the player using a non-blocking send.
 		select {
-		case out.err <- err:
+		case out.err <- TagOutputError(readResult, err):
 		default:
 		}
 		return n, err

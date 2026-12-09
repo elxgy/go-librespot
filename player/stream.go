@@ -4,10 +4,22 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"sync"
 
 	librespot "github.com/elxgy/go-librespot"
 	metadatapb "github.com/elxgy/go-librespot/proto/spotify/metadata"
 )
+
+type closeOnceSource struct {
+	librespot.AudioSource
+	once sync.Once
+	err  error
+}
+
+func (s *closeOnceSource) Close() error {
+	s.once.Do(func() { s.err = s.AudioSource.Close() })
+	return s.err
+}
 
 type Stream struct {
 	PlaybackId []byte
@@ -21,7 +33,27 @@ type Stream struct {
 	Media  *librespot.Media
 	File   *metadatapb.AudioFile
 
-	closers []io.Closer
+	cancelIO  func()
+	closers   []io.Closer
+	closeOnce sync.Once
+	closeErr  error
+}
+
+// WrapStream attaches close-once source protection and owned closers to a stream.
+func WrapStream(playbackId []byte, requestedId librespot.SpotifyId, source librespot.AudioSource, media *librespot.Media, file *metadatapb.AudioFile, closers ...io.Closer) *Stream {
+	if source != nil {
+		if _, ok := source.(*closeOnceSource); !ok {
+			source = &closeOnceSource{AudioSource: source}
+		}
+	}
+	return &Stream{
+		PlaybackId:  playbackId,
+		RequestedId: requestedId,
+		Source:      source,
+		Media:       media,
+		File:        file,
+		closers:     closers,
+	}
 }
 
 func (s *Stream) Is(id librespot.SpotifyId) bool {
@@ -42,13 +74,20 @@ func (s *Stream) Is(id librespot.SpotifyId) bool {
 	}
 }
 
+func (s *Stream) CancelIO() {
+	if s != nil && s.cancelIO != nil {
+		s.cancelIO()
+	}
+}
+
 func (s *Stream) Close() error {
-	var err error
-	if closer, ok := s.Source.(io.Closer); ok {
-		err = closer.Close()
-	}
-	for _, c := range s.closers {
-		err = errors.Join(err, c.Close())
-	}
-	return err
+	s.closeOnce.Do(func() {
+		if closer, ok := s.Source.(io.Closer); ok {
+			s.closeErr = closer.Close()
+		}
+		for _, c := range s.closers {
+			s.closeErr = errors.Join(s.closeErr, c.Close())
+		}
+	})
+	return s.closeErr
 }

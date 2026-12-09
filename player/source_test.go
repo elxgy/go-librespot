@@ -7,11 +7,46 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/elxgy/go-librespot/output"
 )
 
 type countingSource struct {
 	mu     sync.Mutex
 	closes int
+}
+
+func TestReadResultRetainsOriginWhileOutputDrains(t *testing.T) {
+	source := NewSwitchingAudioSource(0)
+	outgoing := rampSource(0, 0, 0)
+	incoming := rampSource(64, 10, 0)
+	source.SetPrimary(outgoing)
+
+	drain := make(chan struct{})
+	taggedResult := make(chan error, 1)
+	readDone := make(chan output.ReadResult, 1)
+	go func() {
+		result := output.ReadSamples(source, make([]float32, 16))
+		readDone <- result
+		<-drain
+		taggedResult <- output.TagOutputError(result, result.Err)
+	}()
+
+	result := <-readDone
+	if result.Err != io.EOF || result.Source != outgoing || result.StreamGen != 1 || result.CompletionID == 0 {
+		t.Fatalf("drained read result = %+v", result)
+	}
+	source.setPrimary(incoming, 2)
+	close(drain)
+
+	err := <-taggedResult
+	var outputErr *output.OutputError
+	if !errors.As(err, &outputErr) {
+		t.Fatalf("tagged error = %v, want *output.OutputError", err)
+	}
+	if outputErr.Source != outgoing || outputErr.StreamGen != 1 || outputErr.CompletionID != result.CompletionID {
+		t.Fatalf("tagged identity = (%v, %d, %d), want outgoing generation 1 completion %d", outputErr.Source, outputErr.StreamGen, outputErr.CompletionID, result.CompletionID)
+	}
 }
 
 func (s *countingSource) Read(p []float32) (int, error) { return 0, io.EOF }
@@ -861,8 +896,7 @@ func TestErrorDeliveredAfterBufferedAudio(t *testing.T) {
 	}
 }
 
-// TestDisabledSeekKeepsEOFSemantics: with crossfade disabled, a seek must NOT
-// re-arm the done signal (original behavior only re-armed it in SetPrimary).
+// A successful seek allows the same stream generation to complete again.
 func TestDisabledSeekKeepsEOFSemantics(t *testing.T) {
 	a := rampSource(400, 0, 0)
 
@@ -876,7 +910,7 @@ func TestDisabledSeekKeepsEOFSemantics(t *testing.T) {
 		t.Fatalf("seek failed: %v", err)
 	}
 	readUntilEOF(t, s, 128)
-	expectNotDone(t, s)
+	expectDone(t, s)
 }
 
 // TestConcurrentAccess smokes thread-safety with the race detector.
@@ -1000,6 +1034,26 @@ func TestReadDirectWrapsCurrentSourceError(t *testing.T) {
 	if !errors.Is(err, sentinel) {
 		t.Fatal("expected errors.Is to see through the wrapper")
 	}
+}
+
+func TestCrossfadeBufferedErrorRetainsSource(t *testing.T) {
+	sentinel := errors.New("buffered failure")
+	src := &fakeSource{samples: make([]float32, 200), failAt: 100, failErr: sentinel}
+	s := NewSwitchingAudioSource(80)
+	s.SetPrimary(src)
+	buf := make([]float32, 20)
+	for i := 0; i < 100; i++ {
+		_, err := s.Read(buf)
+		if err == nil {
+			continue
+		}
+		var tagged *SourceError
+		if !errors.As(err, &tagged) || tagged.Source != src || !errors.Is(err, sentinel) {
+			t.Fatalf("buffered error lost its source: %v", err)
+		}
+		return
+	}
+	t.Fatal("buffered failure did not arrive")
 }
 
 // TestReadDirectTerminalErrorUnwrapped pins the other half of the contract:
@@ -1160,6 +1214,27 @@ func TestCrossfadeAckContinuesWithoutRestart(t *testing.T) {
 		want := float32(baseB + fade + k)
 		if got := out[rel+k]; got != want {
 			t.Fatalf("post-fade sample %d: expected %f (no restart), got %f", k, want, got)
+		}
+	}
+}
+
+type endlessAllocationSource struct{}
+
+func (*endlessAllocationSource) Read(p []float32) (int, error) { return len(p), nil }
+func (*endlessAllocationSource) Close() error                  { return nil }
+func (*endlessAllocationSource) SetPositionMs(int64) error     { return nil }
+func (*endlessAllocationSource) PositionMs() int64             { return 0 }
+
+func TestSuccessfulReadsDoNotAllocate(t *testing.T) {
+	for _, fade := range []int{0, 800} {
+		s := NewSwitchingAudioSource(fade)
+		s.SetPrimary(&endlessAllocationSource{})
+		buf := make([]float32, 128)
+		for i := 0; i < 10; i++ {
+			s.Read(buf)
+		}
+		if got := testing.AllocsPerRun(1000, func() { s.Read(buf) }); got != 0 {
+			t.Errorf("fade=%d allocations/read=%v", fade, got)
 		}
 	}
 }

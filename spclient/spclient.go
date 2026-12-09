@@ -71,6 +71,9 @@ func NewSpclient(ctx context.Context, log librespot.Logger, client *http.Client,
 }
 
 func (c *Spclient) innerRequest(ctx context.Context, method string, reqUrl *url.URL, query url.Values, header http.Header, body []byte) (*http.Response, error) {
+	if c.clientToken == "" {
+		return nil, fmt.Errorf("empty client token")
+	}
 	if query != nil {
 		reqUrl.RawQuery = query.Encode()
 	}
@@ -158,11 +161,6 @@ func (c *Spclient) Request(ctx context.Context, method string, path string, quer
 	return c.innerRequest(ctx, method, reqUrl, query, header, body)
 }
 
-type putStateError struct {
-	ErrorType string `json:"error_type"`
-	Message   string `json:"message"`
-}
-
 func (c *Spclient) PutConnectStateInactive(ctx context.Context, spotConnId string, notify bool) error {
 	resp, err := c.Request(
 		ctx,
@@ -193,7 +191,18 @@ func (c *Spclient) PutConnectState(ctx context.Context, spotConnId string, reqPr
 	if err != nil {
 		return fmt.Errorf("failed marshalling PutStateRequest: %w", err)
 	}
-	_, err = backoff.RetryWithData(func() (*http.Response, error) {
+	_, err = c.putConnectState(ctx, spotConnId, reqProto.GetPutStateReason(), reqBody, false)
+	return err
+}
+
+// PutConnectStateRaw PUTs an already marshalled PutStateRequest so callers can
+// snapshot state on their owner goroutine before handing bytes to a worker.
+func (c *Spclient) PutConnectStateRaw(ctx context.Context, spotConnId string, reason connectpb.PutStateReason, reqBody []byte) (*connectpb.Cluster, error) {
+	return c.putConnectState(ctx, spotConnId, reason, reqBody, true)
+}
+
+func (c *Spclient) putConnectState(ctx context.Context, spotConnId string, reason connectpb.PutStateReason, reqBody []byte, parseCluster bool) (*connectpb.Cluster, error) {
+	respBody, err := backoff.RetryWithData(func() ([]byte, error) {
 		resp, err := c.Request(
 			ctx,
 			"PUT",
@@ -210,18 +219,8 @@ func (c *Spclient) PutConnectState(ctx context.Context, spotConnId string, reqPr
 		}
 		defer func() { _ = resp.Body.Close() }()
 
-		if resp.StatusCode != 200 {
-			var putError putStateError
-			if err := json.NewDecoder(resp.Body).Decode(&putError); err != nil {
-				c.log.Debugf("failed reading error response %s", err)
-				return nil, fmt.Errorf("failed reading error response: %w", err)
-			}
-			c.log.Debugf("put state request failed with status %d: %s", resp.StatusCode, putError.Message)
-			reqErr := fmt.Errorf("put state request failed with status %d: %s", resp.StatusCode, putError.Message)
-
-			// 4xx isn't transient: retrying (especially a 429) just adds load, and the next
-			// transition re-sends state anyway. Stop here; a 429 carries a cooldown for a
-			// coalesced resend. Only 5xx / network errors keep the retry budget.
+		if resp.StatusCode != http.StatusOK {
+			reqErr := fmt.Errorf("put state request failed with status %d", resp.StatusCode)
 			if resp.StatusCode == http.StatusTooManyRequests {
 				return nil, backoff.Permanent(&RateLimitedError{RetryAfter: parseRetryAfter(resp.Header), err: reqErr})
 			}
@@ -229,15 +228,31 @@ func (c *Spclient) PutConnectState(ctx context.Context, spotConnId string, reqPr
 				return nil, backoff.Permanent(reqErr)
 			}
 			return nil, reqErr
-		} else {
-			c.log.Debugf("put connect state because %s", reqProto.PutStateReason)
-			return resp, nil
 		}
+		c.log.Debugf("put connect state because %s", reason)
+		if !parseCluster {
+			return nil, nil
+		}
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return nil, backoff.Permanent(fmt.Errorf("failed reading Cluster response: %w", err))
+		}
+		return body, nil
 	}, backoff.WithContext(backoff.WithMaxRetries(backoff.NewConstantBackOff(1*time.Second), 2), ctx))
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return nil
+
+	if !parseCluster {
+		return nil, nil
+	}
+
+	var cluster connectpb.Cluster
+	if err := proto.Unmarshal(respBody, &cluster); err != nil {
+		return nil, fmt.Errorf("failed unmarshalling Cluster: %w", err)
+	}
+
+	return &cluster, nil
 }
 
 // RateLimitedError reports a connect-state 429; RetryAfter is the advised cooldown.
@@ -296,7 +311,7 @@ func (c *Spclient) ResolveStorageInteractive(ctx context.Context, fileId []byte,
 	}
 
 	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("invalid status code from storage resolve: %d", resp.StatusCode)
+		return nil, &librespot.HTTPStatusError{Endpoint: "storage resolve", StatusCode: resp.StatusCode}
 	}
 
 	respBytes, err := io.ReadAll(resp.Body)
@@ -326,7 +341,7 @@ func (c *Spclient) ExtendedMetadata(ctx context.Context, req *extmetadatapb.Batc
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("invalid status code from extended metadata: %d", resp.StatusCode)
+		return nil, &librespot.HTTPStatusError{Endpoint: "extended metadata", StatusCode: resp.StatusCode}
 	}
 
 	respBytes, err := io.ReadAll(resp.Body)
@@ -416,6 +431,30 @@ func (c *Spclient) PlaylistSignals(ctx context.Context, playlist librespot.Spoti
 	return &protoResp, nil
 }
 
+// ContextResolveError reports a non-200 status from context resolution.
+// Transient 5xx statuses are retried inside Request before reaching this error.
+type ContextResolveError struct {
+	StatusCode int
+}
+
+func (e *ContextResolveError) Error() string {
+	return e.httpStatusError().Error()
+}
+
+func (e *ContextResolveError) Unwrap() error {
+	return e.httpStatusError()
+}
+
+func (e *ContextResolveError) httpStatusError() *librespot.HTTPStatusError {
+	return &librespot.HTTPStatusError{Endpoint: "context resolve", StatusCode: e.StatusCode}
+}
+
+// IsAccessDenied reports whether the backend refused the context to this
+// account (403 or 404) rather than failing to produce it.
+func (e *ContextResolveError) IsAccessDenied() bool {
+	return e.StatusCode == http.StatusForbidden || e.StatusCode == http.StatusNotFound
+}
+
 func (c *Spclient) ContextResolve(ctx context.Context, uri string) (*connectpb.Context, error) {
 	resp, err := c.Request(ctx, "GET", fmt.Sprintf("/context-resolve/v1/%s", uri), nil, nil, nil)
 	if err != nil {
@@ -425,7 +464,7 @@ func (c *Spclient) ContextResolve(ctx context.Context, uri string) (*connectpb.C
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("invalid status code from context resolve: %d", resp.StatusCode)
+		return nil, &ContextResolveError{StatusCode: resp.StatusCode}
 	}
 
 	respBytes, err := io.ReadAll(resp.Body)
@@ -546,7 +585,7 @@ func (c *Spclient) PlayPlayRequest(ctx context.Context, fileId []byte, reqProto 
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("invalid status code from playplay license request: %d", resp.StatusCode)
+		return nil, &librespot.HTTPStatusError{Endpoint: "playplay license request", StatusCode: resp.StatusCode}
 	}
 
 	respBytes, err := io.ReadAll(resp.Body)

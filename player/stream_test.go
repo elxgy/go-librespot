@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	librespot "github.com/elxgy/go-librespot"
@@ -113,5 +115,50 @@ func TestStreamIsMatchesRequestedIdAfterRelink(t *testing.T) {
 	other := librespot.SpotifyIdFromGid(librespot.SpotifyIdTypeTrack, bytes.Repeat([]byte{0x03}, 16))
 	if s.Is(other) {
 		t.Fatal("stream must not match an unrelated id")
+	}
+}
+
+type atomicCloser struct{ count atomic.Int32 }
+
+func (c *atomicCloser) Close() error { c.count.Add(1); return nil }
+
+func TestStreamCloseConcurrentOnlyOnce(t *testing.T) {
+	c := &atomicCloser{}
+	s := &Stream{closers: []io.Closer{c}}
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Go(func() { _ = s.Close() })
+	}
+	wg.Wait()
+	if got := c.count.Load(); got != 1 {
+		t.Fatalf("closer called %d times", got)
+	}
+}
+
+type countedAudioSource struct{ count atomic.Int32 }
+
+func (s *countedAudioSource) Read([]float32) (int, error) { return 0, io.EOF }
+func (s *countedAudioSource) Close() error                { s.count.Add(1); return nil }
+func (s *countedAudioSource) SetPositionMs(int64) error   { return nil }
+func (s *countedAudioSource) PositionMs() int64           { return 0 }
+
+func TestDetachedStreamClosesSourceAndOwnedResourcesOnce(t *testing.T) {
+	underlying := &countedAudioSource{}
+	resource := &atomicCloser{}
+	stream := &Stream{Source: &closeOnceSource{AudioSource: underlying}, closers: []io.Closer{resource}}
+	switcher := NewSwitchingAudioSource(0)
+	switcher.SetPrimary(stream.Source)
+	switcher.SetPrimary(&countedAudioSource{})
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() { _ = stream.Close() })
+	}
+	wg.Wait()
+	_ = switcher.Close()
+	if got := underlying.count.Load(); got != 1 {
+		t.Fatalf("decoder closed %d times", got)
+	}
+	if got := resource.count.Load(); got != 1 {
+		t.Fatalf("resource closed %d times", got)
 	}
 }

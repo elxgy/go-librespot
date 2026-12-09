@@ -1,6 +1,7 @@
 package output
 
 import (
+	"errors"
 	"fmt"
 
 	librespot "github.com/elxgy/go-librespot"
@@ -32,6 +33,62 @@ type Output interface {
 
 	// Close closes the output.
 	Close() error
+}
+
+type StreamIdentity interface {
+	StreamIdentity() (librespot.AudioSource, uint64)
+}
+
+type ReadResult struct {
+	N            int
+	Err          error
+	Source       librespot.AudioSource
+	StreamGen    uint64
+	CompletionID uint64
+}
+
+type ReadResultReader interface {
+	ReadWithOrigin([]float32) ReadResult
+}
+
+type OutputError struct {
+	Source       librespot.AudioSource
+	StreamGen    uint64
+	CompletionID uint64
+	Err          error
+}
+
+func (e *OutputError) Error() string { return e.Err.Error() }
+func (e *OutputError) Unwrap() error { return e.Err }
+func (e *OutputError) StreamIdentity() (librespot.AudioSource, uint64) {
+	return e.Source, e.StreamGen
+}
+
+func ReadSamples(reader librespot.Float32Reader, samples []float32) ReadResult {
+	if readerWithOrigin, ok := reader.(ReadResultReader); ok {
+		return readerWithOrigin.ReadWithOrigin(samples)
+	}
+	n, err := reader.Read(samples)
+	return ReadResult{N: n, Err: err}
+}
+
+func TagOutputError(result ReadResult, err error) error {
+	if err == nil {
+		return nil
+	}
+	var tagged StreamIdentity
+	if errors.As(err, &tagged) {
+		return err
+	}
+	if result.Source == nil || result.StreamGen == 0 {
+		return err
+	}
+	return &OutputError{
+		Source:       result.Source,
+		StreamGen:    result.StreamGen,
+		CompletionID: result.CompletionID,
+		Err:          err,
+	}
 }
 
 type NewOutputOptions struct {

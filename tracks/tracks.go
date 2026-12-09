@@ -3,6 +3,7 @@ package tracks
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	librespot "github.com/elxgy/go-librespot"
@@ -22,8 +23,9 @@ type List struct {
 	// playbackOrder maps playback positions to context indices in the pagedList.
 	// The pagedList is NEVER mutated by shuffle — it always holds tracks in
 	// original context order. Only playbackOrder changes.
-	playbackOrder []int // playback position → context index
-	playbackPos   int   // current position in playback order (-1 = not started)
+	playbackOrder      []int // playback position → context index
+	playbackPos        int   // current position in playback order (-1 = not started)
+	detachedIncomplete bool
 
 	playingQueue       bool
 	queue              []*connectpb.ContextTrack
@@ -50,6 +52,69 @@ func NewTrackListFromContext(ctx context.Context, log_ librespot.Logger, sp *spc
 	return tl, nil
 }
 
+type PageFetch struct {
+	owner   *List
+	epoch   uint64
+	request spclient.PageFetch
+}
+
+type PageResult struct {
+	fetch  PageFetch
+	result spclient.PageResult
+}
+
+// NextPageFetch snapshots an input for background fetch without extending the list.
+func (tl *List) NextPageFetch() (PageFetch, error) {
+	idx := 0
+	if n := len(tl.tracks.list); n > 0 {
+		idx = tl.tracks.list[n-1].pageIdx + 1
+	}
+	req, err := tl.ctx.NextPageFetch(idx)
+	if err != nil {
+		return PageFetch{}, err
+	}
+	return PageFetch{owner: tl, epoch: tl.tracks.epoch, request: req}, nil
+}
+
+func (f PageFetch) Index() int  { return f.request.Index() }
+func (f PageFetch) URL() string { return f.request.URL() }
+
+// FetchPage performs I/O without mutating the owning list or resolver.
+func (f PageFetch) FetchPage(ctx context.Context) (PageResult, error) {
+	result, err := f.owner.ctx.FetchPage(ctx, f.request)
+	if err != nil {
+		return PageResult{}, err
+	}
+	return PageResult{fetch: f, result: result}, nil
+}
+
+// ApplyPage must run on the list owner; stale and duplicate results are rejected.
+func (tl *List) ApplyPage(result PageResult) error {
+	if result.fetch.owner != tl || result.fetch.epoch != tl.tracks.epoch {
+		return fmt.Errorf("stale context page result")
+	}
+	idx := 0
+	if n := len(tl.tracks.list); n > 0 {
+		idx = tl.tracks.list[n-1].pageIdx + 1
+	}
+	if idx != result.fetch.request.Index() || !tl.ctx.MatchesPageFetch(result.fetch.request) {
+		return fmt.Errorf("stale context page result")
+	}
+	items, err := tl.ctx.ApplyPage(result.result)
+	if err != nil {
+		return err
+	}
+	if len(items) == 0 {
+		return fmt.Errorf("loaded an empty page for %d", idx)
+	}
+	for i, item := range items {
+		tl.tracks.list = append(tl.tracks.list, pagedListItem[*connectpb.ContextTrack]{item: item, pageIdx: idx, itemIdx: i})
+	}
+	tl.extendPlaybackOrder()
+	tl.detachedIncomplete = true
+	return nil
+}
+
 func (tl *List) Metadata() map[string]string {
 	return tl.ctx.Metadata()
 }
@@ -65,7 +130,7 @@ func (tl *List) ShuffleStartPos() int {
 
 // ensurePlaybackOrder loads all pages and builds the identity playback order if not yet built.
 func (tl *List) ensurePlaybackOrder(ctx context.Context) error {
-	if tl.playbackOrder != nil && tl.tracks.len() == len(tl.playbackOrder)+len(tl.dropped) {
+	if !tl.detachedIncomplete && tl.playbackOrder != nil && tl.tracks.len() == len(tl.playbackOrder)+len(tl.dropped) {
 		return nil
 	}
 
@@ -78,6 +143,7 @@ func (tl *List) ensurePlaybackOrder(ctx context.Context) error {
 	}
 
 	tl.buildPlaybackOrder()
+	tl.detachedIncomplete = false
 	return nil
 }
 
@@ -226,7 +292,7 @@ func (tl *List) UpcomingTracks(ctx context.Context, n int) []*connectpb.Provided
 	}
 
 	// Playback order tracks after current position
-	if tl.playbackOrder != nil && tl.playbackPos >= 0 {
+	if tl.hasUpcomingOrder() {
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 
@@ -266,7 +332,7 @@ func (tl *List) UpcomingTracksLoaded(n int) []*connectpb.ProvidedTrack {
 		}
 	}
 
-	if tl.playbackOrder != nil && tl.playbackPos >= 0 {
+	if tl.hasUpcomingOrder() {
 		loaded := tl.tracks.len()
 		for i := tl.playbackPos + 1; i < len(tl.playbackOrder) && len(tracks) < n; i++ {
 			ctxIdx := tl.playbackOrder[i]
@@ -352,7 +418,7 @@ func (tl *List) NextTracks(ctx context.Context, nextHint []*connectpb.ContextTra
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 
-		if tl.playbackOrder != nil && tl.playbackPos >= 0 {
+		if tl.hasUpcomingOrder() {
 			for i := tl.playbackPos + 1; i < len(tl.playbackOrder) && len(tracks) < maxT; i++ {
 				ctxIdx := tl.playbackOrder[i]
 				track, err := tl.contextTrackAt(ctx, ctxIdx)
@@ -414,7 +480,7 @@ func (tl *List) NextTracksLoaded(nextHint []*connectpb.ContextTrack) []*connectp
 	}
 
 	loaded := tl.tracks.len()
-	if tl.playbackOrder != nil && tl.playbackPos >= 0 {
+	if tl.hasUpcomingOrder() {
 		for i := tl.playbackPos + 1; i < len(tl.playbackOrder) && len(tracks) < maxT; i++ {
 			ctxIdx := tl.playbackOrder[i]
 			if ctxIdx >= loaded {
@@ -477,6 +543,23 @@ func (tl *List) CurrentTrack() *connectpb.ProvidedTrack {
 	return librespot.ContextTrackToProvidedTrack(tl.ctx.Type(), item)
 }
 
+func (tl *List) hasUpcomingOrder() bool {
+	return tl.playbackOrder != nil && (tl.playbackPos >= 0 || (tl.playingQueue && tl.playbackPos == -1))
+}
+
+// GoBeforeStart positions playback before the first context track.
+func (tl *List) GoBeforeStart(ctx context.Context) bool {
+	if err := tl.ensurePlaybackOrder(ctx); err != nil {
+		tl.log.WithError(err).Error("failed building playback order for go before start")
+		return false
+	}
+	if len(tl.playbackOrder) == 0 {
+		return false
+	}
+	tl.playbackPos = -1
+	return true
+}
+
 func (tl *List) GoStart(ctx context.Context) bool {
 	if err := tl.ensurePlaybackOrder(ctx); err != nil {
 		tl.log.WithError(err).Error("failed building playback order for go start")
@@ -499,7 +582,7 @@ func (tl *List) PeekNext(ctx context.Context) *connectpb.ContextTrack {
 	}
 
 	// Look ahead in playback order
-	if tl.playbackOrder != nil && tl.playbackPos >= 0 {
+	if tl.hasUpcomingOrder() {
 		nextPos := tl.playbackPos + 1
 		if nextPos < len(tl.playbackOrder) {
 			ctxIdx := tl.playbackOrder[nextPos]
@@ -529,7 +612,7 @@ func (tl *List) PeekNextLoaded() *connectpb.ContextTrack {
 		return tl.queue[0]
 	}
 
-	if tl.playbackOrder != nil && tl.playbackPos >= 0 {
+	if tl.hasUpcomingOrder() {
 		nextPos := tl.playbackPos + 1
 		if nextPos < len(tl.playbackOrder) {
 			ctxIdx := tl.playbackOrder[nextPos]
@@ -584,9 +667,12 @@ func (tl *List) GoNext(ctx context.Context) bool {
 
 func (tl *List) GoPrev() bool {
 	if tl.playingQueue {
+		if tl.playbackPos < 0 {
+			return false
+		}
 		tl.playingQueue = false
 		// Don't change playbackPos — it was never advanced during queue playback
-		return tl.playbackPos >= 0
+		return true
 	}
 
 	if tl.playbackPos > 0 {
@@ -684,7 +770,7 @@ func (tl *List) ReorderUpNext(from, to int) bool {
 	if from < q || to < q {
 		return false
 	}
-	if tl.playbackOrder == nil || tl.playbackPos < 0 {
+	if !tl.hasUpcomingOrder() {
 		return false
 	}
 	f := tl.playbackPos + 1 + (from - q)
@@ -711,7 +797,7 @@ func (tl *List) RemoveUpNext(index int) bool {
 	if index < q {
 		return tl.RemoveFromQueue(index)
 	}
-	if tl.playbackOrder == nil || tl.playbackPos < 0 {
+	if !tl.hasUpcomingOrder() {
 		return false
 	}
 	pos := tl.playbackPos + 1 + (index - q)
@@ -744,6 +830,19 @@ func (tl *List) SetQueue(_ []*connectpb.ContextTrack, next []*connectpb.ContextT
 
 func (tl *List) SetPlayingQueue(val bool) {
 	tl.playingQueue = len(tl.queue) > 0 && val
+}
+
+// UpcomingQueue returns a shallow copy of the manually queued tracks still to
+// play, excluding the currently playing queue entry. It never fetches pages or
+// modifies playbackOrder.
+func (tl *List) UpcomingQueue() []*connectpb.ContextTrack {
+	if tl.playingQueue {
+		if len(tl.queue) <= 1 {
+			return nil
+		}
+		return slices.Clone(tl.queue[1:])
+	}
+	return slices.Clone(tl.queue)
 }
 
 func (tl *List) ToggleShuffle(ctx context.Context, shuffle bool) error {

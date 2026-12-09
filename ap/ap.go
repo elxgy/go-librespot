@@ -57,13 +57,16 @@ type Accesspoint struct {
 	conn    net.Conn
 	encConn *shannonConn
 
-	done            chan struct{}
-	closeOnce       sync.Once
-	recvLoopOnce    sync.Once
-	recvChans       map[PacketType][]chan Packet
-	recvChansLock   sync.RWMutex
-	lastPongAck     time.Time
-	lastPongAckLock sync.Mutex
+	done             chan struct{}
+	closeOnce        sync.Once
+	recvLoopOnce     sync.Once
+	generationMu     sync.Mutex
+	generation       chan struct{}
+	generationClosed bool
+	recvChans        map[PacketType][]*packetReceiver
+	recvChansLock    sync.RWMutex
+	lastPongAck      time.Time
+	lastPongAckLock  sync.Mutex
 
 	// connMu protects conn, encConn, and welcome pointer state.
 	connMu  sync.RWMutex
@@ -75,7 +78,7 @@ func NewAccesspoint(log librespot.Logger, addr librespot.GetAddressFunc, deviceI
 		baseCtx = context.Background()
 	}
 	ctx, cancel := context.WithCancel(baseCtx)
-	return &Accesspoint{log: log, baseCtx: baseCtx, ctx: ctx, cancel: cancel, addr: addr, deviceId: deviceId, done: make(chan struct{}), recvChans: make(map[PacketType][]chan Packet)}
+	return &Accesspoint{log: log, baseCtx: baseCtx, ctx: ctx, cancel: cancel, addr: addr, deviceId: deviceId, done: make(chan struct{}), recvChans: make(map[PacketType][]*packetReceiver)}
 }
 
 func (ap *Accesspoint) Done() <-chan struct{} {
@@ -83,6 +86,35 @@ func (ap *Accesspoint) Done() <-chan struct{} {
 }
 
 var ErrAccesspointClosed = errors.New("accesspoint closed")
+var ErrAccesspointReconnected = errors.New("accesspoint connection replaced")
+
+func (ap *Accesspoint) GenerationDone() <-chan struct{} {
+	ap.generationMu.Lock()
+	defer ap.generationMu.Unlock()
+	if ap.generation == nil {
+		ap.generation = make(chan struct{})
+	}
+	return ap.generation
+}
+
+func (ap *Accesspoint) invalidateGeneration() {
+	ap.generationMu.Lock()
+	defer ap.generationMu.Unlock()
+	if ap.generation == nil {
+		ap.generation = make(chan struct{})
+	}
+	if !ap.generationClosed {
+		close(ap.generation)
+		ap.generationClosed = true
+	}
+}
+
+func (ap *Accesspoint) renewGeneration() {
+	ap.generationMu.Lock()
+	defer ap.generationMu.Unlock()
+	ap.generation = make(chan struct{})
+	ap.generationClosed = false
+}
 
 func (ap *Accesspoint) init(ctx context.Context) (err error) {
 	// read 16 nonce bytes
@@ -224,6 +256,10 @@ func (ap *Accesspoint) connect(ctx context.Context, creds *pb.LoginCredentials) 
 		return err
 	}
 
+	conn := ap.conn
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopCancel()
+
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = ap.conn.SetDeadline(deadline)
 		defer func() { _ = ap.conn.SetDeadline(time.Time{}) }()
@@ -251,12 +287,21 @@ func (ap *Accesspoint) connect(ctx context.Context, creds *pb.LoginCredentials) 
 func (ap *Accesspoint) Close() {
 	ap.closeOnce.Do(func() {
 		close(ap.done)
-		ap.closeConn()
 		ap.cancel()
+		ap.closeConn()
 	})
 }
 
 func (ap *Accesspoint) Send(ctx context.Context, pktType PacketType, payload []byte) error {
+	return ap.send(ctx, nil, pktType, payload)
+}
+
+// SendForGeneration refuses to send a queued request on a replacement connection.
+func (ap *Accesspoint) SendForGeneration(ctx context.Context, generation <-chan struct{}, pktType PacketType, payload []byte) error {
+	return ap.send(ctx, generation, pktType, payload)
+}
+
+func (ap *Accesspoint) send(ctx context.Context, generation <-chan struct{}, pktType PacketType, payload []byte) error {
 	ap.connMu.RLock()
 	select {
 	case <-ap.done:
@@ -264,10 +309,23 @@ func (ap *Accesspoint) Send(ctx context.Context, pktType PacketType, payload []b
 		return ErrAccesspointClosed
 	default:
 	}
-
+	if generation != nil {
+		ap.generationMu.Lock()
+		valid := ap.generation == generation && !ap.generationClosed
+		ap.generationMu.Unlock()
+		if !valid {
+			ap.connMu.RUnlock()
+			return ErrAccesspointReconnected
+		}
+	}
 	encConn := ap.encConn
 	ap.connMu.RUnlock()
-
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if encConn == nil {
+		return ErrAccesspointClosed
+	}
 	if err := encConn.sendPacket(ctx, pktType, payload); err != nil {
 		select {
 		case <-ap.done:
@@ -276,14 +334,19 @@ func (ap *Accesspoint) Send(ctx context.Context, pktType PacketType, payload []b
 			return err
 		}
 	}
-
 	return nil
+}
+
+type packetReceiver struct {
+	c       chan Packet
+	dropped uint64
 }
 
 const recvChanSize = 32
 
 func (ap *Accesspoint) Receive(types ...PacketType) <-chan Packet {
 	ch := make(chan Packet, recvChanSize)
+	recv := &packetReceiver{c: ch}
 	ap.connMu.RLock()
 	select {
 	case <-ap.done:
@@ -296,7 +359,7 @@ func (ap *Accesspoint) Receive(types ...PacketType) <-chan Packet {
 	ap.recvChansLock.Lock()
 	for _, type_ := range types {
 		ll, _ := ap.recvChans[type_]
-		ll = append(ll, ch)
+		ll = append(ll, recv)
 		ap.recvChans[type_] = ll
 	}
 	ap.recvChansLock.Unlock()
@@ -353,11 +416,16 @@ loop:
 				ap.recvChansLock.RUnlock()
 
 				handled := false
-				for _, ch := range ll {
+				for _, recv := range ll {
 					select {
-					case ch <- Packet{Type: pkt, Payload: payload}:
+					case recv.c <- Packet{Type: pkt, Payload: payload}:
 					case <-ap.done:
 						break loop
+					default:
+						recv.dropped++
+						if recv.dropped&(recv.dropped-1) == 0 {
+							ap.log.Warnf("dropped %d packets for slow accesspoint receiver (latest type %v)", recv.dropped, pkt)
+						}
 					}
 					handled = true
 				}
@@ -370,6 +438,7 @@ loop:
 	}
 
 	// always close as we might end up here because of application errors
+	ap.invalidateGeneration()
 	ap.closeConn()
 
 	// if we shouldn't stop, try to reconnect
@@ -377,7 +446,7 @@ loop:
 	case <-ap.done:
 	default:
 		ap.connMu.Lock()
-		if err := backoff.Retry(ap.reconnect, backoff.WithContext(backoff.NewExponentialBackOff(), ap.ctx)); err != nil {
+		if err := backoff.Retry(ap.reconnect, backoff.WithContext(backoff.WithMaxRetries(backoff.NewExponentialBackOff(), 5), ap.ctx)); err != nil {
 			ap.log.WithError(err).Errorf("failed reconnecting accesspoint")
 			ap.connMu.Unlock()
 
@@ -396,7 +465,8 @@ loop:
 
 	var closedChannels []chan Packet
 	for _, ll := range ap.recvChans {
-		for _, ch := range ll {
+		for _, recv := range ll {
+			ch := recv.c
 			// call close on each channel only once
 			if !slices.Contains(closedChannels, ch) {
 				closedChannels = append(closedChannels, ch)
@@ -435,15 +505,25 @@ func (ap *Accesspoint) reconnect() (err error) {
 		return backoff.Permanent(fmt.Errorf("cannot reconnect without APWelcome"))
 	}
 
-	if err = ap.connect(ap.ctx, &pb.LoginCredentials{
+	ctx, cancel := context.WithTimeout(ap.ctx, 30*time.Second)
+	defer cancel()
+	if err = ap.connect(ctx, &pb.LoginCredentials{
 		Typ:      ap.welcome.ReusableAuthCredentialsType,
 		Username: ap.welcome.CanonicalUsername,
 		AuthData: ap.welcome.ReusableAuthCredentials,
 	}); err != nil {
+		var loginErr *AccesspointLoginError
+		if errors.As(err, &loginErr) && loginErr.Message != nil {
+			switch loginErr.Message.GetErrorCode() {
+			case pb.ErrorCode_BadCredentials, pb.ErrorCode_PremiumAccountRequired, pb.ErrorCode_ExtraVerificationRequired, pb.ErrorCode_InvalidAppKey, pb.ErrorCode_ApplicationBanned:
+				return backoff.Permanent(err)
+			}
+		}
 		return err
 	}
 
 	ap.resetPongAckDeadline()
+	ap.renewGeneration()
 
 	// if we are here the "recvLoop" has already died, restart it
 	go ap.recvLoop()

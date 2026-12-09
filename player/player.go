@@ -64,11 +64,15 @@ type Player struct {
 	cmd       chan playerCmd
 	ev        chan Event
 	done      chan struct{}
+	closing   chan struct{}
 	closeOnce sync.Once
 
 	volumeSteps uint32
 
 	startedPlaying time.Time
+
+	// streamGen counts primary streams set; written only by manageLoop, read from anywhere.
+	streamGen atomic.Uint64
 }
 
 type playerCmdType int
@@ -174,22 +178,15 @@ type Options struct {
 	//
 	// This is only supported on the pipe backend.
 	AudioOutputPipeFormat string
+
+	// NewOutput, when non-nil, overrides default audio output creation.
+	NewOutput func(source librespot.Float32Reader, volume float32) (output.Output, error)
 }
 
 func NewPlayer(opts *Options) (*Player, error) {
-	p := &Player{
-		log:                       opts.Log,
-		crossfadeSamples:          max(opts.CrossfadeSamples, 0),
-		sp:                        opts.Spclient,
-		audioKey:                  opts.AudioKey,
-		events:                    opts.Events,
-		cache:                     opts.Cache,
-		cdnQuarantine:             make(map[string]time.Time),
-		flacEnabled:               opts.FlacEnabled,
-		normalisationEnabled:      opts.NormalisationEnabled,
-		normalisationUseAlbumGain: opts.NormalisationUseAlbumGain,
-		normalisationPregain:      opts.NormalisationPregain,
-		newOutput: func(reader librespot.Float32Reader, volume float32) (output.Output, error) {
+	newOut := opts.NewOutput
+	if newOut == nil {
+		newOut = func(reader librespot.Float32Reader, volume float32) (output.Output, error) {
 			return output.NewOutput(&output.NewOutputOptions{
 				Log:              opts.Log,
 				Backend:          opts.AudioBackend,
@@ -207,11 +204,26 @@ func NewPlayer(opts *Options) (*Player, error) {
 				OutputPipe:       opts.AudioOutputPipe,
 				OutputPipeFormat: opts.AudioOutputPipeFormat,
 			})
-		},
+		}
+	}
+	p := &Player{
+		log:                       opts.Log,
+		crossfadeSamples:          max(opts.CrossfadeSamples, 0),
+		sp:                        opts.Spclient,
+		audioKey:                  opts.AudioKey,
+		events:                    opts.Events,
+		cache:                     opts.Cache,
+		cdnQuarantine:             make(map[string]time.Time),
+		flacEnabled:               opts.FlacEnabled,
+		normalisationEnabled:      opts.NormalisationEnabled,
+		normalisationUseAlbumGain: opts.NormalisationUseAlbumGain,
+		normalisationPregain:      opts.NormalisationPregain,
+		newOutput:                 newOut,
 
-		cmd:  make(chan playerCmd),
-		ev:   make(chan Event, 128),
-		done: make(chan struct{}),
+		cmd:     make(chan playerCmd),
+		ev:      make(chan Event, 128),
+		done:    make(chan struct{}),
+		closing: make(chan struct{}),
 	}
 	if opts.CountryCode != nil {
 		cc := *opts.CountryCode
@@ -238,6 +250,13 @@ func (p *Player) sendCmd(cmd playerCmd) bool {
 	}
 }
 
+func (p *Player) emit(event Event) {
+	select {
+	case p.ev <- event:
+	case <-p.closing:
+	}
+}
+
 func (p *Player) manageLoop() {
 	// currently available output device
 	var out output.Output
@@ -251,6 +270,79 @@ func (p *Player) manageLoop() {
 
 	// init main source
 	source := NewSwitchingAudioSource(p.crossfadeSamples)
+	pendingDone := make(map[uint64][]SourceCompletion)
+	pendingErrors := make(map[uint64]Event)
+	seenCompletions := make(map[uint64]uint64)
+
+	emitCompletion := func(completion SourceCompletion) {
+		if completion.ID == 0 {
+			return
+		}
+		current := p.streamGen.Load()
+		if completion.StreamGen > current {
+			pendingDone[completion.StreamGen] = append(pendingDone[completion.StreamGen], completion)
+			return
+		}
+		if completion.StreamGen < current {
+			return
+		}
+		if seenCompletions[completion.StreamGen] == completion.ID {
+			return
+		}
+		seenCompletions[completion.StreamGen] = completion.ID
+		p.emit(Event{Type: EventTypeNotPlaying, StreamGen: completion.StreamGen, Source: completion.Source})
+	}
+
+	flushPending := func(generation uint64) {
+		for seenGeneration := range seenCompletions {
+			if seenGeneration < generation {
+				delete(seenCompletions, seenGeneration)
+			}
+		}
+		for gen, completions := range pendingDone {
+			if gen <= generation {
+				delete(pendingDone, gen)
+				if gen == generation {
+					for _, completion := range completions {
+						emitCompletion(completion)
+					}
+				}
+			}
+		}
+		if event, ok := pendingErrors[generation]; ok {
+			delete(pendingErrors, generation)
+			p.emit(event)
+		}
+		for gen := range pendingErrors {
+			if gen < generation {
+				delete(pendingErrors, gen)
+			}
+		}
+	}
+
+	retireOutput := func() {
+		if out != nil {
+			_ = out.Close()
+			out = nil
+			outErr = make(<-chan error)
+		}
+	}
+
+	restartOutput := func() error {
+		if out != nil {
+			return nil
+		}
+		var err error
+		out, err = p.newOutput(source, volume)
+		if err != nil {
+			return err
+		}
+		outErr = out.Error()
+		if paused {
+			return out.Pause()
+		}
+		return out.Resume()
+	}
 
 loop:
 	for {
@@ -265,13 +357,25 @@ loop:
 					break
 				}
 
-				// create a new output device if needed; a device that finished
-				// on EOF is dead and must not be reused
+				// A closed output cannot be reused; replace it after the source
+				// switch so the new device cannot consume the displaced source.
 				if out != nil && out.Closed() {
-					_ = out.Close()
-					out = nil
-					outErr = make(<-chan error)
+					retireOutput()
 				}
+
+				// Flush the previous source BEFORE switching, otherwise the
+				// new track's opening is buffered then dropped, clipping it
+				// on pulseaudio (#292). Drop no longer restarts the stream.
+				if data.drop && out != nil {
+					_ = out.Drop()
+				}
+
+				// Count before installing the source so events and StreamGen()
+				// reflect the new generation as soon as the output can read it.
+				generation := p.streamGen.Add(1)
+
+				// set source
+				source.setPrimary(data.source, generation)
 				if out == nil {
 					var err error
 					out, err = p.newOutput(source, volume)
@@ -279,20 +383,9 @@ loop:
 						cmd.resp <- err
 						break
 					}
-
 					outErr = out.Error()
 					p.log.Debugf("created new output device")
 				}
-
-				// Flush the previous source BEFORE switching, otherwise the
-				// new track's opening is buffered then dropped, clipping it
-				// on pulseaudio (#292). Drop no longer restarts the stream.
-				if data.drop {
-					_ = out.Drop()
-				}
-
-				// set source
-				source.SetPrimary(data.source)
 				if data.paused {
 					if err := out.Pause(); err != nil {
 						cmd.resp <- err
@@ -310,10 +403,11 @@ loop:
 				cmd.resp <- nil
 
 				if data.paused {
-					p.ev <- Event{Type: EventTypePause}
+					p.emit(Event{Type: EventTypePause, StreamGen: p.streamGen.Load()})
 				} else {
-					p.ev <- Event{Type: EventTypePlay}
+					p.emit(Event{Type: EventTypePlay, StreamGen: p.streamGen.Load()})
 				}
+				flushPending(generation)
 			case playerCmdPlay:
 				if out != nil {
 					if err := out.Resume(); err != nil {
@@ -321,7 +415,7 @@ loop:
 					} else {
 						paused = false
 						cmd.resp <- nil
-						p.ev <- Event{Type: EventTypeResume}
+						p.emit(Event{Type: EventTypeResume, StreamGen: p.streamGen.Load()})
 					}
 				} else {
 					cmd.resp <- nil
@@ -333,7 +427,7 @@ loop:
 					} else {
 						paused = true
 						cmd.resp <- nil
-						p.ev <- Event{Type: EventTypePause}
+						p.emit(Event{Type: EventTypePause, StreamGen: p.streamGen.Load()})
 					}
 				} else {
 					cmd.resp <- nil
@@ -348,7 +442,7 @@ loop:
 				}
 
 				cmd.resp <- struct{}{}
-				p.ev <- Event{Type: EventTypeStop}
+				p.emit(Event{Type: EventTypeStop, StreamGen: p.streamGen.Load()})
 			case playerCmdSeek:
 				if out != nil {
 					if err := source.SetPositionMs(cmd.data.(int64)); err != nil {
@@ -392,34 +486,66 @@ loop:
 			if err != nil {
 				p.log.WithError(err).Errorf("output device failed")
 			}
-
-			// the current output device has exited, clean it up
-			_ = out.Close()
-			out = nil
-			outErr = make(<-chan error)
-
-			if err != nil {
-				p.log.Tracef("cleared closed output device")
-
-				// Carry the failing source when the read path tagged
-				// it, so the embedder can ignore stops that predate
-				// the currently loaded track. Untagged (nil) stops
-				// keep the previous behavior.
-				// FIXME: this is called even if not needed, like when autoplay starts
-				var failedSource librespot.AudioSource
-				var sourceErr *SourceError
-				if errors.As(err, &sourceErr) {
-					failedSource = sourceErr.Source
+			if err == nil {
+				// Legacy outputs use nil for drained EOF. The source completion
+				// carries the identity; replace the dead device and let that event
+				// drive the next-track transition.
+				retireOutput()
+				if restartErr := restartOutput(); restartErr != nil {
+					p.emit(Event{Type: EventTypeStop, StreamGen: p.streamGen.Load(), Err: restartErr})
 				}
-				p.ev <- Event{Type: EventTypeStop, Source: failedSource}
-			} else {
-				// nil error means the output finished after a natural EOF: same
-				// flow as the source-done signal so the next track loads.
-				p.ev <- Event{Type: EventTypeNotPlaying}
+				continue
 			}
-		case <-source.Done():
-			p.ev <- Event{Type: EventTypeNotPlaying}
+
+			var identity output.StreamIdentity
+			if !errors.As(err, &identity) {
+				// An untagged output failure belongs to the current device state.
+				// Keep its legacy stop behavior, but retire the device first.
+				retireOutput()
+				p.emit(Event{Type: EventTypeStop, StreamGen: p.streamGen.Load(), Err: err})
+				continue
+			}
+			failedSource, generation := identity.StreamIdentity()
+			currentGeneration := p.streamGen.Load()
+			var sourceErr *SourceError
+			var completionID uint64
+			if errors.As(err, &sourceErr) {
+				completionID = sourceErr.CompletionID
+			}
+			var outputErr *output.OutputError
+			if errors.As(err, &outputErr) && outputErr.CompletionID != 0 {
+				completionID = outputErr.CompletionID
+			}
+			if generation != currentGeneration {
+				if generation > currentGeneration {
+					if completionID != 0 && errors.Is(err, io.EOF) {
+						emitCompletion(SourceCompletion{Source: failedSource, StreamGen: generation, ID: completionID})
+					} else {
+						pendingErrors[generation] = Event{Type: EventTypeStop, StreamGen: generation, Source: failedSource, Err: err}
+					}
+				}
+				retireOutput()
+				if generation < currentGeneration {
+					if restartErr := restartOutput(); restartErr != nil {
+						p.emit(Event{Type: EventTypeStop, StreamGen: currentGeneration, Err: restartErr})
+					}
+				}
+				continue
+			}
+
+			retireOutput()
+			if completionID != 0 && errors.Is(err, io.EOF) {
+				emitCompletion(SourceCompletion{Source: failedSource, StreamGen: generation, ID: completionID})
+				continue
+			}
+			event := Event{Type: EventTypeStop, StreamGen: generation, Source: failedSource, Err: err}
+			p.emit(event)
+		case <-source.Completions():
+			for _, completion := range source.TakeCompletions() {
+				emitCompletion(completion)
+			}
 		}
+
 	}
 
 	// Stop the output device first so the output goroutine stops reading
@@ -442,12 +568,20 @@ func (p *Player) HasBeenPlayingFor() time.Duration {
 	return time.Since(p.startedPlaying)
 }
 
+// StreamGen identifies the primary stream currently set, counting up each time
+// one is set. Read it after SetPrimaryStream to learn the generation of the
+// stream just handed over; events carry the same value.
+func (p *Player) StreamGen() uint64 {
+	return p.streamGen.Load()
+}
+
 func (p *Player) Receive() <-chan Event {
 	return p.ev
 }
 
 func (p *Player) Close() {
 	p.closeOnce.Do(func() {
+		close(p.closing)
 		p.sendCmd(playerCmd{typ: playerCmdClose})
 	})
 	<-p.done
@@ -531,7 +665,9 @@ func (p *Player) SetSecondaryStream(source librespot.AudioSource) {
 	<-resp
 }
 
-func (p *Player) httpChunkedReaderFromStorageResolve(log librespot.Logger, client *http.Client, storageResolve *downloadpb.StorageResolveResponse) (*audio.HttpChunkedReader, error) {
+func (p *Player) httpChunkedReaderFromStorageResolve(ctx context.Context, log librespot.Logger, client *http.Client, storageResolve *downloadpb.StorageResolveResponse) (*audio.HttpChunkedReader, error) {
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
 	if storageResolve.Result == downloadpb.StorageResolveResponse_STORAGE {
 		return nil, fmt.Errorf("old storage not supported")
 	} else if storageResolve.Result == downloadpb.StorageResolveResponse_RESTRICTED {
@@ -567,8 +703,11 @@ func (p *Player) httpChunkedReaderFromStorageResolve(log librespot.Logger, clien
 			}
 
 			var rawStream *audio.HttpChunkedReader
-			rawStream, err = audio.NewHttpChunkedReader(log, client, cdnUrl.String())
+			rawStream, err = audio.NewHttpChunkedReaderContext(ctx, log, client, cdnUrl.String())
 			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
 				log.WithError(err).WithField("host", cdnUrl.Host).Warnf("failed creating chunked reader, trying next url")
 				p.cdnQuarantineMu.Lock()
 				p.cdnQuarantine[cdnUrl.Host] = time.Now()
@@ -879,7 +1018,7 @@ func (p *Player) NewStream(ctx context.Context, client *http.Client, spotId libr
 		p.events.PostStreamRequestAudioKey(playbackId)
 		p.events.PostStreamResolveStorage(playbackId)
 
-		httpStream, err := p.httpChunkedReaderFromStorageResolve(log, client, storageResolve)
+		httpStream, err := p.httpChunkedReaderFromStorageResolve(ctx, log, client, storageResolve)
 		if err != nil {
 			return nil, fmt.Errorf("failed creating chunked reader: %w", err)
 		}
@@ -896,6 +1035,7 @@ func (p *Player) NewStream(ctx context.Context, client *http.Client, spotId libr
 			})
 		}
 
+		httpStream.BindLoadContext(ctx)
 		rawStream = httpStream
 		p.events.PostStreamInitHttpChunkReader(playbackId, httpStream)
 	}
@@ -967,7 +1107,19 @@ func (p *Player) NewStream(ctx context.Context, client *http.Client, spotId libr
 		log.Debugf("start position %dms is past the end (%dms), starting from the beginning", mediaPosition, media.Duration())
 	}
 
+	if httpStream, ok := rawStream.(*audio.HttpChunkedReader); ok {
+		if err := httpStream.CompleteLoad(); err != nil {
+			if closer, ok := stream.(io.Closer); ok {
+				_ = closer.Close()
+			}
+			return nil, fmt.Errorf("failed completing stream load: %w", err)
+		}
+	}
 	succeeded = true
 	streamHandedOff = true
-	return &Stream{PlaybackId: playbackId, RequestedId: requestedId, Source: stream, Media: media, File: file, closers: []io.Closer{decryptedStream, rawStream}}, nil
+	result := WrapStream(playbackId, requestedId, stream, media, file, decryptedStream)
+	if httpStream, ok := rawStream.(*audio.HttpChunkedReader); ok {
+		result.cancelIO = httpStream.Cancel
+	}
+	return result, nil
 }

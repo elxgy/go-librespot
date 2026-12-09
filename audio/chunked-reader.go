@@ -24,10 +24,11 @@ const (
 
 	// chunkResponseHeaderTimeout bounds time-to-headers for a CDN request.
 	chunkResponseHeaderTimeout = 10 * time.Second
-	// chunkReadTimeout bounds a full chunk download (headers + 1 MiB body,
-	// including retries) so a stalled CDN connection cannot hang the reader.
-	chunkReadTimeout = 60 * time.Second
 )
+
+// chunkReadTimeout bounds a full chunk download (headers + 1 MiB body,
+// including retries) so a stalled CDN connection cannot hang the reader.
+var chunkReadTimeout = 60 * time.Second
 
 var contentRangeRegexp = regexp.MustCompile("^bytes (\\d+)-(\\d+)/(\\d+)$")
 
@@ -79,6 +80,10 @@ type HttpChunkedReader struct {
 	ctx        context.Context
 	cancel     context.CancelFunc
 
+	loadMu   sync.Mutex
+	loadCtx  context.Context
+	stopLoad func() bool
+
 	completeMu      sync.Mutex
 	completedChunks int
 	onComplete      func(io.ReaderAt, int64)
@@ -105,6 +110,10 @@ func newChunkHTTPClient(caller *http.Client) *http.Client {
 }
 
 func NewHttpChunkedReader(log librespot.Logger, client *http.Client, audioUrl string) (_ *HttpChunkedReader, err error) {
+	return NewHttpChunkedReaderContext(context.Background(), log, client, audioUrl)
+}
+
+func NewHttpChunkedReaderContext(constructionCtx context.Context, log librespot.Logger, client *http.Client, audioUrl string) (_ *HttpChunkedReader, err error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &HttpChunkedReader{
 		log:    log,
@@ -126,7 +135,7 @@ func NewHttpChunkedReader(log librespot.Logger, client *http.Client, audioUrl st
 	}()
 
 	// request the first chunk, needed for the complete content length
-	firstChunkCtx, firstChunkCancel := context.WithTimeout(r.ctx, chunkReadTimeout)
+	firstChunkCtx, firstChunkCancel := context.WithTimeout(constructionCtx, chunkReadTimeout)
 	defer firstChunkCancel()
 	resp, err := r.downloadChunk(firstChunkCtx, 0)
 	if err != nil {
@@ -161,8 +170,43 @@ func NewHttpChunkedReader(log librespot.Logger, client *http.Client, audioUrl st
 	return r, nil
 }
 
+// BindLoadContext keeps decoder setup and initial seek within the caller's deadline.
+func (r *HttpChunkedReader) BindLoadContext(ctx context.Context) {
+	r.loadMu.Lock()
+	defer r.loadMu.Unlock()
+	r.loadCtx = ctx
+	r.stopLoad = context.AfterFunc(ctx, func() {
+		r.loadMu.Lock()
+		defer r.loadMu.Unlock()
+		if r.loadCtx != nil {
+			r.cancel()
+		}
+	})
+}
+
+// CompleteLoad transfers the reader to its independent stream lifetime.
+func (r *HttpChunkedReader) CompleteLoad() error {
+	r.loadMu.Lock()
+	defer r.loadMu.Unlock()
+	if r.loadCtx == nil {
+		return nil
+	}
+	if err := r.loadCtx.Err(); err != nil {
+		return err
+	}
+	r.stopLoad()
+	r.loadCtx = nil
+	r.stopLoad = nil
+	return nil
+}
+
 func (r *HttpChunkedReader) closeErr(err error) error {
 	if err != nil && r.isClosed() {
+		r.loadMu.Lock()
+		defer r.loadMu.Unlock()
+		if r.loadCtx != nil && r.loadCtx.Err() != nil {
+			return r.loadCtx.Err()
+		}
 		return net.ErrClosed
 	}
 
@@ -203,7 +247,11 @@ func (r *HttpChunkedReader) downloadChunk(ctx context.Context, idx int) (*http.R
 
 		if resp.StatusCode != http.StatusPartialContent {
 			_ = resp.Body.Close()
-			return nil, fmt.Errorf("invalid chunk response status: %s", resp.Status)
+			statusErr := &librespot.HTTPStatusError{Endpoint: "audio file", StatusCode: resp.StatusCode}
+			if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+				return nil, backoff.Permanent(statusErr)
+			}
+			return nil, statusErr
 		}
 
 		return resp, nil
@@ -257,7 +305,17 @@ func (r *HttpChunkedReader) fetchChunk(idx int) ([]byte, error) {
 		chunk.Wait()
 	}
 
-	data, err := r.downloadAndRead(idx)
+	return r.downloadClaimedChunk(idx, chunk)
+}
+
+func (r *HttpChunkedReader) downloadClaimedChunk(idx int, chunk *chunkItem) ([]byte, error) {
+	var data []byte
+	var err error
+	if r.isClosed() {
+		err = net.ErrClosed
+	} else {
+		data, err = r.downloadAndRead(idx)
+	}
 
 	chunk.L.Lock()
 	chunk.fetching = false
@@ -294,17 +352,29 @@ func (r *HttpChunkedReader) prefetchChunks(curr int) {
 }
 
 func (r *HttpChunkedReader) startPrefetch(idx int) bool {
-	r.prefetchMu.Lock()
-	defer r.prefetchMu.Unlock()
+	chunk := r.chunks[idx]
 
+	r.prefetchMu.Lock()
 	if r.isClosed() {
+		r.prefetchMu.Unlock()
 		return false
 	}
 
+	chunk.L.Lock()
+	if chunk.data != nil || chunk.fetching {
+		chunk.L.Unlock()
+		r.prefetchMu.Unlock()
+		return true
+	}
+	chunk.fetching = true
+	chunk.L.Unlock()
+
 	r.prefetchWg.Add(1)
+	r.prefetchMu.Unlock()
+
 	go func() {
 		defer r.prefetchWg.Done()
-		_, _ = r.fetchChunk(idx)
+		_, _ = r.downloadClaimedChunk(idx, chunk)
 	}()
 
 	return true
@@ -318,7 +388,7 @@ func (r *HttpChunkedReader) Read(p []byte) (n int, err error) {
 
 func (r *HttpChunkedReader) ReadAt(p []byte, pos int64) (n int, _ error) {
 	if r.isClosed() {
-		return 0, net.ErrClosed
+		return 0, r.closeErr(net.ErrClosed)
 	}
 
 	chunkIdx, off := int(pos/DefaultChunkSize), int(pos%DefaultChunkSize)
@@ -530,7 +600,16 @@ func (r *HttpChunkedReader) TotalTime() time.Duration {
 	return sum
 }
 
+func (r *HttpChunkedReader) Cancel() { r.cancel() }
+
 func (r *HttpChunkedReader) Close() error {
+	r.loadMu.Lock()
+	if r.stopLoad != nil {
+		r.stopLoad()
+		r.stopLoad = nil
+		r.loadCtx = nil
+	}
+	r.loadMu.Unlock()
 	r.prefetchMu.Lock()
 	r.cancel()
 	r.prefetchMu.Unlock()

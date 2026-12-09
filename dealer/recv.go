@@ -9,6 +9,7 @@ import (
 	"io"
 	"reflect"
 	"strings"
+	"sync"
 	"time"
 
 	connectpb "github.com/elxgy/go-librespot/proto/spotify/connectstate"
@@ -29,15 +30,54 @@ type requestReceiver struct {
 	c chan Request
 }
 
-type Request struct {
-	resp chan bool
+type requestState struct {
+	mu       sync.Mutex
+	deadline time.Time
+	claimed  bool
+	finished bool
+	resp     chan bool
+	life     *dealerConnection
+}
 
+type Request struct {
+	state        *requestState
 	MessageIdent string
 	Payload      RequestPayload
 }
 
+// Claim must be called immediately before applying a request. It succeeds once,
+// only before the deadline and before a reply or timeout has won.
+func (req Request) Claim() bool {
+	if req.state == nil {
+		return false
+	}
+	if req.state.life != nil {
+		req.state.life.mu.Lock()
+		defer req.state.life.mu.Unlock()
+		if !req.state.life.valid || req.state.life.ctx.Err() != nil {
+			return false
+		}
+	}
+	req.state.mu.Lock()
+	defer req.state.mu.Unlock()
+	if req.state.claimed || req.state.finished || !time.Now().Before(req.state.deadline) {
+		return false
+	}
+	req.state.claimed = true
+	return true
+}
+
 func (req Request) Reply(success bool) {
-	req.resp <- success
+	if req.state == nil {
+		return
+	}
+	req.state.mu.Lock()
+	defer req.state.mu.Unlock()
+	if req.state.finished || !time.Now().Before(req.state.deadline) {
+		return
+	}
+	req.state.finished = true
+	req.state.resp <- success
 }
 
 type RequestPayload struct {
@@ -69,6 +109,7 @@ type RequestPayload struct {
 			RestorePaused       string `json:"restore_paused"`
 			RestorePosition     string `json:"restore_position"`
 			RestoreTrack        string `json:"restore_track"`
+			RetainSession       string `json:"retain_session"`
 			AlwaysPlaySomething bool   `json:"always_play_something"`
 			AllowSeeking        bool   `json:"allow_seeking"`
 			SkipTo              struct {
@@ -216,7 +257,8 @@ func (d *Dealer) ReceiveMessage(uriPrefixes ...string) <-chan Message {
 	return c
 }
 
-func (d *Dealer) handleRequest(rawMsg *RawMessage) {
+func (d *Dealer) handleRequestForConnection(rawMsg *RawMessage, life *dealerConnection) {
+	deadline := time.Now().Add(dealerReplyTimeout)
 	//goland:noinspection GoImportUsedAsName
 	log := d.log.WithField("uri", rawMsg.MessageIdent)
 
@@ -241,33 +283,50 @@ func (d *Dealer) handleRequest(rawMsg *RawMessage) {
 		return
 	}
 
-	// Dispatch on its own goroutine: the recvLoop must never block on a slow
-	// or absent consumer, only on shutdown.
-	resp := make(chan bool, 1)
+	state := &requestState{deadline: deadline, resp: make(chan bool, 1), life: life}
+	select {
+	case d.requestSlots <- struct{}{}:
+	default:
+		d.queueReply(life, rawMsg.Key, false)
+		return
+	}
+	d.requestWG.Add(1)
 	go func() {
+		defer d.requestWG.Done()
+		defer func() { <-d.requestSlots }()
+		defer func() { state.mu.Lock(); state.finished = true; state.mu.Unlock() }()
+		timer := time.NewTimer(time.Until(deadline))
+		defer timer.Stop()
+		request := Request{state: state, MessageIdent: rawMsg.MessageIdent, Payload: payload}
 		select {
-		case recv.c <- Request{
-			resp:         resp,
-			MessageIdent: rawMsg.MessageIdent,
-			Payload:      payload,
-		}:
-		case <-d.done:
+		case recv.c <- request:
+		case <-timer.C:
+			state.mu.Lock()
+			state.finished = true
+			state.mu.Unlock()
+			d.queueReply(life, rawMsg.Key, false)
+			return
+		case <-life.ctx.Done():
 			return
 		}
-
 		select {
-		case success := <-resp:
-			if err := d.sendReply(rawMsg.Key, success); err != nil {
-				log.WithError(err).Error("failed sending dealer reply")
+		case success := <-state.resp:
+			d.queueReply(life, rawMsg.Key, success)
+		case <-timer.C:
+			state.mu.Lock()
+			if state.finished {
+				state.mu.Unlock()
+				success := <-state.resp
+				d.queueReply(life, rawMsg.Key, success)
+				return
 			}
-		case <-time.After(dealerReplyTimeout):
-			log.Warn("dealer request reply timed out")
-			if err := d.sendReply(rawMsg.Key, false); err != nil {
-				log.WithError(err).Error("failed sending dealer reply")
-			}
-		case <-d.done:
+			state.finished = true
+			state.mu.Unlock()
+			d.queueReply(life, rawMsg.Key, false)
+		case <-life.ctx.Done():
 		}
 	}()
+
 }
 
 // A duplicate registration is a programming error, but the library must not

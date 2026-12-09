@@ -51,6 +51,9 @@ func (c *shannonConn) sendPacket(ctx context.Context, pktType PacketType, payloa
 
 	c.sendLock.Lock()
 	defer c.sendLock.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	// set nonce on cipher and increment
 	c.sendCipher.NonceU32(c.sendNonce)
@@ -64,8 +67,8 @@ func (c *shannonConn) sendPacket(ctx context.Context, pktType PacketType, payloa
 	c.sendCipher.Finish(mac)
 
 	if deadline, ok := ctx.Deadline(); ok {
-		_ = c.conn.SetDeadline(deadline)
-		defer func() { _ = c.conn.SetDeadline(time.Time{}) }()
+		_ = c.conn.SetWriteDeadline(deadline)
+		defer func() { _ = c.conn.SetWriteDeadline(time.Time{}) }()
 	}
 
 	// write it all out
@@ -111,8 +114,8 @@ func (c *shannonConn) receivePacket(ctx context.Context) (PacketType, []byte, er
 	}
 
 	if deadline, ok := ctx.Deadline(); ok {
-		_ = c.conn.SetDeadline(deadline)
-		defer func() { _ = c.conn.SetDeadline(time.Time{}) }()
+		_ = c.conn.SetReadDeadline(deadline)
+		defer func() { _ = c.conn.SetReadDeadline(time.Time{}) }()
 	}
 
 	// set nonce on cipher and increment

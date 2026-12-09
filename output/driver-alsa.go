@@ -87,10 +87,11 @@ func newAlsaOutput(opts *NewOutputOptions) (*alsaOutput, error) {
 	}
 
 	if err := out.setupMixer(); err != nil {
-		if uintptr(unsafe.Pointer(out.mixerHandle)) != 0 {
+		if out.mixerHandle != nil {
 			C.snd_mixer_close(out.mixerHandle)
 		}
-
+		out.mixerHandle = nil
+		out.mixerElemHandle = nil
 		out.mixerEnabled = false
 		out.log.WithError(err).Warnf("failed setting up output device mixer")
 	}
@@ -396,7 +397,8 @@ func (out *alsaOutput) outputLoop(pcmHandle *C.snd_pcm_t, gen uint64) {
 		// It must not hold the lock: pause/close/delay would otherwise block
 		// for the whole read. The handle check is repeated after the read
 		// because pause may have closed the device in the meantime.
-		n, err := out.reader.Read(floats)
+		readResult := ReadSamples(out.reader, floats)
+		n, err := readResult.N, readResult.Err
 
 		out.lock.Lock()
 		if pcmHandle != out.pcmHandle || gen != out.gen {
@@ -430,8 +432,9 @@ func (out *alsaOutput) outputLoop(pcmHandle *C.snd_pcm_t, gen uint64) {
 				shorts := floatLeToS16Le(floats)
 				data = unsafe.Pointer(&shorts[0])
 			default:
-				out.err <- fmt.Errorf("unsupported PCM format: %s", pcmFormatName(out.pcmFormat))
+				out.err <- TagOutputError(readResult, fmt.Errorf("unsupported PCM format: %s", pcmFormatName(out.pcmFormat)))
 				out.closed = true
+				out.gen++
 				out.lock.Unlock()
 				return
 			}
@@ -442,8 +445,9 @@ func (out *alsaOutput) outputLoop(pcmHandle *C.snd_pcm_t, gen uint64) {
 				if errCode < 0 {
 					// Failed to recover from this error. Close the output and
 					// report the error.
-					out.err <- out.alsaError("snd_pcm_recover", C.int(errCode))
+					out.err <- TagOutputError(readResult, out.alsaError("snd_pcm_recover", C.int(errCode)))
 					out.closed = true
+					out.gen++
 					out.lock.Unlock()
 					return
 				}
@@ -463,29 +467,29 @@ func (out *alsaOutput) outputLoop(pcmHandle *C.snd_pcm_t, gen uint64) {
 			C.snd_pcm_wait(pcmHandle, 500) // 500ms timeout
 			errCode := C.snd_pcm_close(pcmHandle)
 			out.lock.Lock()
-			if out.closed {
-				// Close ran while the device drained; it owns the
-				// teardown, so report nothing.
+			if out.closed || gen != out.gen || out.pcmHandle != nil {
+				// Close or Resume took ownership while this PCM drained.
 				out.lock.Unlock()
 				return
 			}
 			if errCode < 0 {
-				out.err <- out.alsaError("snd_pcm_close", errCode)
+				out.err <- TagOutputError(readResult, out.alsaError("snd_pcm_close", errCode))
 				out.closed = true
+				out.gen++
 				out.lock.Unlock()
 				return
 			}
-			// Mark the output dead and report a nil error so manageLoop
-			// retires it and creates a fresh one on the next Set: reusing
-			// this output would reopen the device with no writer loop.
+			// The output is dead after draining, so manageLoop must retire it.
 			out.closed = true
-			out.err <- nil
+			out.gen++
+			out.err <- TagOutputError(readResult, err)
 			out.lock.Unlock()
 			return
 		} else if err != nil {
 			// Got some other error. Close the output and report the error.
-			out.err <- err
+			out.err <- TagOutputError(readResult, err)
 			out.closed = true
+			out.gen++
 			out.lock.Unlock()
 			return
 		}
@@ -502,10 +506,12 @@ func (out *alsaOutput) Pause() error {
 		return nil
 	}
 
-	if err := C.snd_pcm_close(out.pcmHandle); err < 0 {
+	err := C.snd_pcm_close(out.pcmHandle)
+	out.pcmHandle = nil
+	out.gen++
+	if err < 0 {
 		return out.alsaError("snd_pcm_close", err)
 	}
-	out.pcmHandle = nil
 
 	return nil
 }
@@ -604,24 +610,29 @@ func (out *alsaOutput) Close() error {
 	out.lock.Lock()
 	defer out.lock.Unlock()
 
-	if out.closed {
-		return nil
-	}
+	out.closed = true
+	out.gen++
+	var closeErr error
 
 	if out.pcmHandle != nil {
-		if err := C.snd_pcm_close(out.pcmHandle); err < 0 {
-			return out.alsaError("snd_pcm_close", err)
-		}
+		err := C.snd_pcm_close(out.pcmHandle)
 		out.pcmHandle = nil
-	}
-
-	if out.mixerEnabled {
-		if err := C.snd_mixer_close(out.mixerHandle); err < 0 {
-			return out.alsaError("snd_mixer_close", err)
+		if err < 0 {
+			closeErr = out.alsaError("snd_pcm_close", err)
 		}
 	}
 
-	out.closed = true
+	if out.mixerHandle != nil {
+		err := C.snd_mixer_close(out.mixerHandle)
+		out.mixerHandle = nil
+		out.mixerElemHandle = nil
+		out.mixerEnabled = false
+		if err < 0 {
+			if closeErr == nil {
+				closeErr = out.alsaError("snd_mixer_close", err)
+			}
+		}
+	}
 
-	return nil
+	return closeErr
 }

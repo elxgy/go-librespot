@@ -163,6 +163,9 @@ func (p *AppPlayer) updateState(ctx context.Context) {
 }
 
 func (p *AppPlayer) putConnectState(ctx context.Context, reason connectpb.PutStateReason) error {
+	if p.sess == nil || p.sess.Spclient() == nil {
+		return nil
+	}
 	if reason == connectpb.PutStateReason_BECAME_INACTIVE {
 		return p.sess.Spclient().PutConnectStateInactive(ctx, p.spotConnId, false)
 	}

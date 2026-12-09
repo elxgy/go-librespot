@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"math"
 	"strconv"
@@ -51,13 +50,16 @@ func (p *AppPlayer) prefetchNext(ctx context.Context) {
 
 	p.app.log.WithField("uri", nextId.Uri()).Debugf("prefetching next %s", nextId.Type())
 
+	oldSecondary := p.secondaryStream
 	p.secondaryStream, err = p.player.NewStream(ctx, p.app.client, *nextId, p.app.cfg.Bitrate, 0)
 	if err != nil {
 		p.app.log.WithError(err).WithField("uri", nextId.String()).Warnf("failed prefetching %s stream", nextId.Type())
+		p.secondaryStream = oldSecondary
 		return
 	}
 
 	p.player.SetSecondaryStream(p.secondaryStream.Source)
+	p.releaseStream(oldSecondary)
 
 	p.app.log.WithField("uri", nextId.Uri()).
 		Infof("prefetched %s %s (duration: %dms)", nextId.Type(),
@@ -195,7 +197,7 @@ func (p *AppPlayer) handlePlayerEvent(ctx context.Context, ev *player.Event) {
 			},
 		})
 
-		hasNextTrack, err := p.advanceNext(context.TODO(), false, false)
+		hasNextTrack, err := p.advanceNext(ctx, false, false)
 		if err != nil {
 			p.app.log.WithError(err).Error("failed advancing to next track")
 		}
@@ -299,18 +301,34 @@ func (p *AppPlayer) loadContext(ctx context.Context, spotCtx *connectpb.Context,
 }
 
 func closeStream(s *player.Stream) {
-	if s == nil {
-		return
-	}
-	if closer, ok := s.Source.(io.Closer); ok {
-		_ = closer.Close()
+	if s != nil {
+		s.CancelIO()
+		_ = s.Close()
 	}
 }
 
+func (p *AppPlayer) releaseStream(s *player.Stream) {
+	if s == nil {
+		return
+	}
+	p.releaseWG.Add(1)
+	go func() { defer p.releaseWG.Done(); closeStream(s) }()
+}
+
 func (p *AppPlayer) loadCurrentTrack(ctx context.Context, paused, drop bool) error {
-	if p.primaryStream != nil {
-		p.sess.Events().OnPrimaryStreamUnload(p.primaryStream, p.player.PositionMs())
-		closeStream(p.primaryStream)
+	oldStream := p.primaryStream
+	committed := false
+	defer func() {
+		if committed {
+			p.releaseStream(oldStream)
+		} else if p.primaryStream == nil {
+			p.primaryStream = oldStream
+		}
+	}()
+	if oldStream != nil {
+		if p.sess != nil && p.sess.Events() != nil {
+			p.sess.Events().OnPrimaryStreamUnload(oldStream, p.player.PositionMs())
+		}
 		p.primaryStream = nil
 	}
 
@@ -347,7 +365,8 @@ func (p *AppPlayer) loadCurrentTrack(ctx context.Context, paused, drop bool) err
 		p.secondaryStream = nil
 		prefetched = true
 	} else {
-		closeStream(p.secondaryStream)
+		p.player.SetSecondaryStream(nil)
+		p.releaseStream(p.secondaryStream)
 		p.secondaryStream = nil
 		prefetched = false
 
@@ -359,10 +378,19 @@ func (p *AppPlayer) loadCurrentTrack(ctx context.Context, paused, drop bool) err
 	}
 
 	if err := p.player.SetPrimaryStream(p.primaryStream.Source, paused, drop); err != nil {
+		p.player.Stop()
+		p.player.SetSecondaryStream(nil)
+		failed := p.primaryStream
+		p.primaryStream = nil
+		committed = true
+		p.releaseStream(failed)
 		return fmt.Errorf("failed setting stream for %s: %w", spotId, err)
 	}
+	committed = true
 
-	p.sess.Events().PostPrimaryStreamLoad(p.primaryStream, paused)
+	if p.sess != nil && p.sess.Events() != nil {
+		p.sess.Events().PostPrimaryStreamLoad(p.primaryStream, paused)
+	}
 
 	p.app.log.WithField("uri", spotId.Uri()).
 		Infof("loaded %s %s (paused: %t, position: %dms, duration: %dms, prefetched: %t)", spotId.Type(),
@@ -777,6 +805,7 @@ func (p *AppPlayer) volumeUpdated(ctx context.Context) {
 
 func (p *AppPlayer) stopPlayback(ctx context.Context) error {
 	p.player.Stop()
+	p.player.SetSecondaryStream(nil)
 	closeStream(p.primaryStream)
 	p.primaryStream = nil
 	closeStream(p.secondaryStream)
@@ -790,7 +819,7 @@ func (p *AppPlayer) stopPlayback(ctx context.Context) error {
 	p.schedulePrefetchNext()
 
 	if p.app.cfg.ZeroconfEnabled {
-		p.logout <- p
+		p.requestLogout(ctx)
 	}
 
 	p.app.server.Emit(&ApiEvent{

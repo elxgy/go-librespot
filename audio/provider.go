@@ -22,8 +22,15 @@ func (e KeyProviderError) Error() string {
 	return fmt.Sprintf("failed retrieving aes key with code %d", e.Code)
 }
 
+type requestAccesspoint interface {
+	Done() <-chan struct{}
+	GenerationDone() <-chan struct{}
+	Receive(...ap.PacketType) <-chan ap.Packet
+	SendForGeneration(context.Context, <-chan struct{}, ap.PacketType, []byte) error
+}
+
 type KeyProvider struct {
-	ap      *ap.Accesspoint
+	ap      requestAccesspoint
 	log     librespot.Logger
 	baseCtx context.Context
 
@@ -82,10 +89,12 @@ func (p *KeyProvider) warnInvalidSeq(seq uint32) {
 }
 
 type keyRequest struct {
-	seq    uint32
-	gid    []byte
-	fileId []byte
-	resp   chan keyResponse
+	ctx        context.Context
+	generation <-chan struct{}
+	seq        uint32
+	gid        []byte
+	fileId     []byte
+	resp       chan keyResponse
 }
 
 type keyResponse struct {
@@ -155,7 +164,7 @@ func (p *KeyProvider) recvLoop() {
 			_ = binary.Write(&buf, binary.BigEndian, req.seq)
 			_ = binary.Write(&buf, binary.BigEndian, uint16(0))
 
-			if err := p.ap.Send(p.baseCtx, ap.PacketTypeRequestKey, buf.Bytes()); err != nil {
+			if err := p.ap.SendForGeneration(req.ctx, req.generation, ap.PacketTypeRequestKey, buf.Bytes()); err != nil {
 				p.takeRequest(req.seq)
 				req.resp <- keyResponse{err: fmt.Errorf("failed sending key request for file %s, gid: %s: %w",
 					hex.EncodeToString(req.fileId), librespot.GidToBase62(req.gid), err)}
@@ -168,11 +177,14 @@ func (p *KeyProvider) recvLoop() {
 }
 
 func (p *KeyProvider) Request(ctx context.Context, gid []byte, fileId []byte) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	done := p.ap.Done()
+	generation := p.ap.GenerationDone()
 
 	p.startReceiving()
 
-	req := keyRequest{gid: gid, fileId: fileId, resp: make(chan keyResponse, 1)}
+	req := keyRequest{ctx: ctx, generation: generation, gid: gid, fileId: fileId, resp: make(chan keyResponse, 1)}
 	p.reqsMu.Lock()
 	req.seq = p.nextSeq
 	p.nextSeq++
@@ -184,19 +196,27 @@ func (p *KeyProvider) Request(ctx context.Context, gid []byte, fileId []byte) ([
 	select {
 	case <-done:
 		return nil, ap.ErrAccesspointClosed
+	case <-generation:
+		return nil, ap.ErrAccesspointReconnected
 	case p.reqChan <- req:
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
 
 	var resp keyResponse
 	select {
 	case resp = <-req.resp:
+		select {
+		case <-generation:
+			return nil, ap.ErrAccesspointReconnected
+		default:
+		}
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-done:
 		return nil, ap.ErrAccesspointClosed
+	case <-generation:
+		return nil, ap.ErrAccesspointReconnected
 	}
 
 	if resp.err != nil {

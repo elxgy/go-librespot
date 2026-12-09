@@ -125,7 +125,6 @@ func NewApp(cfg *Config) (app *App, err error) {
 func (app *App) newAppPlayer(ctx context.Context, creds any) (_ *AppPlayer, err error) {
 	appPlayer := &AppPlayer{
 		app:          app,
-		stop:         make(chan struct{}, 1),
 		logout:       app.logoutCh,
 		countryCode:  new(string),
 		volumeUpdate: make(chan float32, 1),
@@ -193,6 +192,7 @@ func (app *App) newAppPlayer(ctx context.Context, creds any) (_ *AppPlayer, err 
 		AudioOutputPipeFormat: app.cfg.AudioOutputPipeFormat,
 	},
 	); err != nil {
+		appPlayer.sess.Close()
 		return nil, fmt.Errorf("failed initializing player: %w", err)
 	}
 

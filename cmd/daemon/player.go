@@ -11,6 +11,8 @@ import (
 	"io"
 	"maps"
 	"math"
+	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,21 +24,41 @@ import (
 
 	librespot "github.com/elxgy/go-librespot"
 	"github.com/elxgy/go-librespot/ap"
+	"github.com/elxgy/go-librespot/audio"
 	"github.com/elxgy/go-librespot/dealer"
 	"github.com/elxgy/go-librespot/player"
 	connectpb "github.com/elxgy/go-librespot/proto/spotify/connectstate"
-	"github.com/elxgy/go-librespot/session"
+	"github.com/elxgy/go-librespot/spclient"
 	"github.com/elxgy/go-librespot/tracks"
 )
 
+type appSession interface {
+	ClientId() string
+	Username() string
+	StoredCredentials() []byte
+	Spclient() *spclient.Spclient
+	AudioKey() *audio.KeyProvider
+	Events() player.EventManager
+	Dealer() *dealer.Dealer
+	Accesspoint() *ap.Accesspoint
+	WebApi(context.Context, string, string, url.Values, http.Header, []byte) (*http.Response, error)
+	Close()
+}
+
 type AppPlayer struct {
 	app  *App
-	sess *session.Session
+	sess appSession
 
-	stop   chan struct{}
-	logout chan *AppPlayer
+	lifecycleMu sync.Mutex
+	running     bool
+	closing     bool
+	runCancel   context.CancelFunc
+	done        chan struct{}
+	releaseWG   sync.WaitGroup
+	logout      chan *AppPlayer
 
 	player            *player.Player
+	apReceive         func(...ap.PacketType) <-chan ap.Packet
 	initialVolumeOnce sync.Once
 	volumeUpdate      chan float32
 
@@ -107,7 +129,7 @@ func (p *AppPlayer) handleDealerMessage(ctx context.Context, msg dealer.Message)
 		// this should happen only with zeroconf enabled
 		p.app.log.WithField("username", librespot.ObfuscateUsername(p.sess.Username())).
 			Debugf("requested logout out")
-		p.logout <- p
+		p.requestLogout(ctx)
 	} else if strings.HasPrefix(msg.Uri, "hm://connect-state/v1/cluster") {
 		var clusterUpdate connectpb.ClusterUpdate
 		if err := proto.Unmarshal(msg.Payload, &clusterUpdate); err != nil {
@@ -347,6 +369,15 @@ func (p *AppPlayer) handlePlayerCommand(ctx context.Context, req dealer.RequestP
 		return nil
 	default:
 		return fmt.Errorf("unsupported player command: %s", req.Command.Endpoint)
+	}
+}
+
+func (p *AppPlayer) requestLogout(ctx context.Context) bool {
+	select {
+	case p.logout <- p:
+		return true
+	case <-ctx.Done():
+		return false
 	}
 }
 
@@ -628,21 +659,85 @@ func (p *AppPlayer) handleMprisEvent(ctx context.Context, req mpris.MediaPlayer2
 	return nil
 }
 
-func (p *AppPlayer) Close() {
-	p.stop <- struct{}{}
-	p.player.Close()
-	p.sess.Close()
+func (p *AppPlayer) cleanup() {
+	primaryStream, secondaryStream := p.primaryStream, p.secondaryStream
+	p.primaryStream = nil
+	p.secondaryStream = nil
+	if primaryStream != nil {
+		primaryStream.CancelIO()
+	}
+	if secondaryStream != nil {
+		secondaryStream.CancelIO()
+	}
+	if p.player != nil {
+		p.player.Close()
+	}
+	closeStream(primaryStream)
+	closeStream(secondaryStream)
+	p.releaseWG.Wait()
+	if p.sess != nil {
+		p.sess.Close()
+	}
 }
 
-func (p *AppPlayer) Run(ctx context.Context, apiRecv <-chan ApiRequest, mprisRecv <-chan mpris.MediaPlayer2PlayerCommand) {
+func (p *AppPlayer) Close() {
+	p.lifecycleMu.Lock()
+	if p.done == nil {
+		p.done = make(chan struct{})
+	}
+	done := p.done
+	if p.closing {
+		p.lifecycleMu.Unlock()
+		<-done
+		return
+	}
+	p.closing = true
+	if p.running {
+		p.runCancel()
+		p.lifecycleMu.Unlock()
+		<-done
+		return
+	}
+	p.lifecycleMu.Unlock()
+	p.cleanup()
+	close(done)
+}
+
+func (p *AppPlayer) Run(parent context.Context, apiRecv <-chan ApiRequest, mprisRecv <-chan mpris.MediaPlayer2PlayerCommand) {
+	p.lifecycleMu.Lock()
+	if p.done == nil {
+		p.done = make(chan struct{})
+	}
+	if p.closing {
+		p.lifecycleMu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(parent)
+	p.running = true
+	p.runCancel = cancel
+	done := p.done
+	p.lifecycleMu.Unlock()
+	defer func() {
+		cancel()
+		p.lifecycleMu.Lock()
+		p.closing = true
+		p.lifecycleMu.Unlock()
+		p.cleanup()
+		close(done)
+	}()
+
 	err := p.sess.Dealer().Connect(ctx)
 	if err != nil {
 		p.app.log.WithError(err).Error("failed connecting to dealer")
-		p.Close()
 		return
 	}
 
-	apRecv := p.sess.Accesspoint().Receive(ap.PacketTypeProductInfo, ap.PacketTypeCountryCode)
+	var apRecv <-chan ap.Packet
+	if p.apReceive != nil {
+		apRecv = p.apReceive(ap.PacketTypeProductInfo, ap.PacketTypeCountryCode)
+	} else {
+		apRecv = p.sess.Accesspoint().Receive(ap.PacketTypeProductInfo, ap.PacketTypeCountryCode)
+	}
 	msgRecv := p.sess.Dealer().ReceiveMessage("hm://pusher/v1/connections/", "hm://connect-state/v1/")
 	reqRecv := p.sess.Dealer().ReceiveRequest("hm://connect-state/v1/player/command")
 	playerRecv := p.player.Receive()
@@ -652,7 +747,7 @@ func (p *AppPlayer) Run(ctx context.Context, apiRecv <-chan ApiRequest, mprisRec
 
 	for {
 		select {
-		case <-p.stop:
+		case <-ctx.Done():
 			return
 		case pkt, ok := <-apRecv:
 			if !ok {
@@ -672,6 +767,9 @@ func (p *AppPlayer) Run(ctx context.Context, apiRecv <-chan ApiRequest, mprisRec
 			}
 		case req, ok := <-reqRecv:
 			if !ok {
+				continue
+			}
+			if !req.Claim() {
 				continue
 			}
 
