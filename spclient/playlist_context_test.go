@@ -184,6 +184,30 @@ func (suite *RequestSuite) TestPlaylistContextPictureAndUntimedItems() {
 	suite.NotContains(contextTracks(spotCtx)[0].Metadata, "added_at")
 }
 
+func (suite *RequestSuite) TestPlaylistContextHandlesNilItemAttributes() {
+	suite.answerWith(protoAnswer(suite, &playlist4pb.SelectedListContent{
+		Length: proto.Int32(1),
+		Contents: &playlist4pb.ListItems{
+			Pos:       proto.Int32(0),
+			Truncated: proto.Bool(false),
+			Items: []*playlist4pb.Item{
+				{Uri: proto.String("spotify:track:2VXgwSL3jCwYrnTh47mes8"), Attributes: nil},
+			},
+		},
+		OwnerUsername: proto.String("spotify"),
+	}))
+
+	spotCtx, err := suite.spclient.ContextResolve(suite.T().Context(), testPlaylistUri)
+	suite.Require().NoError(err)
+
+	tracks := contextTracks(spotCtx)
+	suite.Require().Len(tracks, 1)
+	suite.Equal("spotify:track:2VXgwSL3jCwYrnTh47mes8", tracks[0].Uri)
+	suite.Equal("", tracks[0].Uid)
+	suite.Equal("spotify", tracks[0].Metadata["added_by_username"])
+	suite.NotContains(tracks[0].Metadata, "added_at")
+}
+
 func (suite *RequestSuite) TestContextResolveFallsBackForPlaylists() {
 	suite.answerWith(
 		func(w http.ResponseWriter) { w.WriteHeader(http.StatusNotFound) },
