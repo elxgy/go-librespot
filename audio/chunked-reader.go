@@ -137,15 +137,13 @@ func NewHttpChunkedReaderContext(constructionCtx context.Context, log librespot.
 	// request the first chunk, needed for the complete content length
 	firstChunkCtx, firstChunkCancel := context.WithTimeout(constructionCtx, chunkReadTimeout)
 	defer firstChunkCancel()
-	resp, err := r.downloadChunk(firstChunkCtx, 0)
+	firstChunk, header, err := r.downloadChunk(firstChunkCtx, 0)
 	if err != nil {
 		return nil, fmt.Errorf("failed requesting first chunk: %w", err)
 	}
 
-	defer func() { _ = resp.Body.Close() }()
-
 	// parse the Content-Range header with the complete content length
-	_, _, r.len, err = parseContentRange(resp)
+	_, _, r.len, err = parseContentRange(&http.Response{Header: header})
 	if err != nil {
 		return nil, fmt.Errorf("invalid first chunk content range response: %w", err)
 	}
@@ -158,10 +156,7 @@ func NewHttpChunkedReaderContext(constructionCtx context.Context, log librespot.
 		r.chunks[i] = newChunkItem()
 	}
 
-	r.chunks[0].data, err = io.ReadAll(r.measureLatency(resp.Body))
-	if err != nil {
-		return nil, fmt.Errorf("failed reading first chunk: %w", err)
-	}
+	r.chunks[0].data = firstChunk
 
 	// The first chunk is fetched eagerly here, so count it towards completion.
 	r.completedChunks = 1
@@ -217,45 +212,106 @@ func (r *HttpChunkedReader) isClosed() bool {
 	return r.ctx.Err() != nil
 }
 
-func (r *HttpChunkedReader) downloadChunk(ctx context.Context, idx int) (*http.Response, error) {
+// chunkStallTimeout is how long a chunk request may go without receiving a
+// byte before it is abandoned and retried.
+var chunkStallTimeout = 10 * time.Second
+
+var errChunkStalled = errors.New("chunk download stalled")
+
+func (r *HttpChunkedReader) downloadChunk(ctx context.Context, idx int) ([]byte, http.Header, error) {
+	type chunkResponse struct {
+		data   []byte
+		header http.Header
+	}
+
+	// MaxElapsedTime is 0 so a stalled attempt (10s) still gets its retry
+	// budget; the caller's ctx (bounded by chunkReadTimeout) caps total time.
 	retryBackoff := backoff.WithContext(func() backoff.BackOff {
 		b := backoff.NewExponentialBackOff()
 		b.InitialInterval = 200 * time.Millisecond
 		b.MaxInterval = 1 * time.Second
-		b.MaxElapsedTime = 5 * time.Second
+		b.MaxElapsedTime = 0
 		return backoff.WithMaxRetries(b, 3)
 	}(), ctx)
 
-	return backoff.RetryWithData(func() (*http.Response, error) {
-		req, err := http.NewRequestWithContext(ctx, "GET", r.url.String(), nil)
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("User-Agent", librespot.UserAgent())
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d",
-			idx*DefaultChunkSize,
-			min(max(r.len, DefaultChunkSize), int64((idx+1)*DefaultChunkSize))-1,
-		))
-		resp, err := r.client.Do(req)
+	res, err := backoff.RetryNotifyWithData(func() (chunkResponse, error) {
+		data, header, err := r.downloadChunkOnce(ctx, idx)
 		if err != nil {
 			err = r.closeErr(err)
 			if errors.Is(err, net.ErrClosed) {
-				return nil, backoff.Permanent(err)
+				return chunkResponse{}, backoff.Permanent(err)
 			}
-			return nil, err
+			return chunkResponse{}, err
 		}
 
-		if resp.StatusCode != http.StatusPartialContent {
-			_ = resp.Body.Close()
-			statusErr := &librespot.HTTPStatusError{Endpoint: "audio file", StatusCode: resp.StatusCode}
-			if resp.StatusCode >= 400 && resp.StatusCode < 500 {
-				return nil, backoff.Permanent(statusErr)
-			}
-			return nil, statusErr
-		}
+		return chunkResponse{data, header}, nil
+	}, retryBackoff, func(err error, _ time.Duration) {
+		r.log.Debugf("retrying chunk %d: %v", idx, err)
+	})
+	return res.data, res.header, err
+}
 
-		return resp, nil
-	}, retryBackoff)
+func (r *HttpChunkedReader) downloadChunkOnce(ctx context.Context, idx int) ([]byte, http.Header, error) {
+	timeout := chunkStallTimeout
+	attemptCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
+	stall := time.AfterFunc(timeout, func() { cancel(errChunkStalled) })
+	defer stall.Stop()
+
+	stalled := func(err error) error {
+		if errors.Is(context.Cause(attemptCtx), errChunkStalled) {
+			return errChunkStalled
+		}
+		return err
+	}
+
+	req, err := http.NewRequestWithContext(attemptCtx, "GET", r.url.String(), nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	req.Header.Set("User-Agent", librespot.UserAgent())
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d",
+		idx*DefaultChunkSize,
+		min(max(r.len, DefaultChunkSize), int64((idx+1)*DefaultChunkSize))-1,
+	))
+
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return nil, nil, stalled(err)
+	}
+
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusPartialContent {
+		statusErr := &librespot.HTTPStatusError{Endpoint: "audio file", StatusCode: resp.StatusCode}
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+			return nil, nil, backoff.Permanent(statusErr)
+		}
+		return nil, nil, statusErr
+	}
+
+	data, err := io.ReadAll(r.measureLatency(&stallReader{resp.Body, stall, timeout}))
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed reading chunk %d: %w", idx, stalled(err))
+	}
+
+	return data, resp.Header, nil
+}
+
+// stallReader restarts the stall timer whenever the body makes progress.
+type stallReader struct {
+	io.Reader
+	timer   *time.Timer
+	timeout time.Duration
+}
+
+func (r *stallReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if n > 0 {
+		r.timer.Reset(r.timeout)
+	}
+	return n, err
 }
 
 func (r *HttpChunkedReader) downloadAndRead(idx int) ([]byte, error) {
@@ -265,16 +321,9 @@ func (r *HttpChunkedReader) downloadAndRead(idx int) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(r.ctx, chunkReadTimeout)
 	defer cancel()
 
-	resp, err := r.downloadChunk(ctx, idx)
+	data, _, err := r.downloadChunk(ctx, idx)
 	if err != nil {
 		return nil, fmt.Errorf("failed downloading chunk %d: %w", idx, r.closeErr(err))
-	}
-
-	defer func() { _ = resp.Body.Close() }()
-
-	data, err := io.ReadAll(r.measureLatency(resp.Body))
-	if err != nil {
-		return nil, fmt.Errorf("failed reading chunk %d: %w", idx, r.closeErr(err))
 	}
 
 	return data, nil

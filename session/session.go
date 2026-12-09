@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
-	"time"
 
 	"github.com/elxgy/go-librespot/events"
 	"github.com/elxgy/go-librespot/mercury"
@@ -77,7 +76,7 @@ func NewSessionFromOptions(ctx context.Context, opts *Options) (sess *Session, e
 	}
 	s.baseCtx, s.baseCancel = context.WithCancel(context.Background())
 	if s.client == nil {
-		s.client = &http.Client{Timeout: 30 * time.Second}
+		s.client = librespot.NewHttpClient()
 	}
 
 	if len(opts.ClientToken) == 0 {
